@@ -1,0 +1,202 @@
+"""Voice → Whisper → LLM редактор → файл/Telegram/clipboard.
+
+Сервис распознавания, редактирования и доставки диктовок.
+Слушает HTTP, принимает голосовой файл (raw body или multipart `file`),
+прогоняет через Whisper (STT) → OpenCode Go (редактор) и доставляет результат:
+  • append в файл-журнал (NextCloud user folder),
+  • сообщение в Telegram,
+  • POST на Windows Clipboard API.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
+
+
+# ---------------------------------------------------------------------------
+# Config from env
+# ---------------------------------------------------------------------------
+
+WHISPER_URL = os.environ.get("WHISPER_URL", "http://127.0.0.1:8000/v1/audio/transcriptions")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+
+LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:4000/v1/chat/completions")
+LLM_MODEL = os.environ.get("LLM_MODEL", "mimo-v2.5")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+
+PROMPT_PATH = Path(os.environ.get("PROMPT_PATH", "/opt/voice_to_clipboard/prompt.md"))
+
+NOTES_FILE = Path(os.environ.get(
+    "NOTES_FILE",
+    "/var/lib/voice_to_clipboard/notes.md",
+))
+# www-data uid/gid on debian — для chown после write (если процесс запущен от www-data, no-op)
+NOTES_OWNER_UID = int(os.environ.get("NOTES_OWNER_UID", "33"))
+NOTES_OWNER_GID = int(os.environ.get("NOTES_OWNER_GID", "33"))
+
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+
+CLIPBOARD_URL = os.environ.get("CLIPBOARD_URL", "http://127.0.0.1:8123/clipboard/")
+
+# Bearer для входящего webhook (опционально). Если пусто — auth выключена.
+WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN", "")
+
+# Таймауты
+WHISPER_TIMEOUT = float(os.environ.get("WHISPER_TIMEOUT", "120"))
+LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "120"))
+DELIVERY_TIMEOUT = float(os.environ.get("DELIVERY_TIMEOUT", "15"))
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    stream=sys.stdout,
+)
+# httpx/httpcore INFO печатают полные URL включая TG bot token — гасим до WARNING.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+log = logging.getLogger("voice2clip")
+
+
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Один долгоживущий httpx клиент — переиспользует TLS-соединения к opencode.ai
+    # и api.telegram.org, экономит handshake на каждом запросе.
+    async with httpx.AsyncClient() as client:
+        app.state.http = client
+        yield
+
+
+app = FastAPI(title="voice-to-clipboard", version="1.0", lifespan=lifespan)
+
+
+def load_prompt() -> str:
+    return PROMPT_PATH.read_text(encoding="utf-8").strip()
+
+
+def check_token(authorization: Annotated[str | None, Header()] = None) -> None:
+    if not WEBHOOK_TOKEN:
+        return
+    expected = f"Bearer {WEBHOOK_TOKEN}"
+    if authorization != expected:
+        raise HTTPException(status_code=401, detail="bad bearer token")
+
+
+async def read_audio(request: Request) -> tuple[bytes, str]:
+    """Читает аудио из запроса. Поддерживает:
+    - multipart/form-data с полем `file` или `data`
+    - raw body (Content-Type: audio/*)
+    """
+    ctype = request.headers.get("content-type", "")
+    if ctype.startswith("multipart/"):
+        form = await request.form()
+        upload = form.get("file") or form.get("data")
+        if not isinstance(upload, UploadFile):
+            raise HTTPException(400, "multipart: ожидается поле 'file' или 'data'")
+        body = await upload.read()
+        return body, upload.content_type or "audio/mp4"
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, "пустое тело запроса")
+    return body, ctype or "audio/mp4"
+
+
+async def transcribe(audio: bytes, mime: str, client: httpx.AsyncClient) -> str:
+    ext = {"audio/mp4": "m4a", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/wav": "wav"}.get(mime, "m4a")
+    files = {"file": (f"voice.{ext}", audio, mime)}
+    data = {"model": WHISPER_MODEL}
+    r = await client.post(WHISPER_URL, files=files, data=data, timeout=WHISPER_TIMEOUT)
+    r.raise_for_status()
+    return r.json()["text"].strip()
+
+
+async def edit_text(raw: str, prompt: str, client: httpx.AsyncClient) -> str:
+    r = await client.post(
+        LLM_URL,
+        headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+        json={
+            "model": LLM_MODEL,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": raw},
+            ],
+        },
+        timeout=LLM_TIMEOUT,
+    )
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"].strip()
+
+
+def append_note(text: str) -> None:
+    NOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y.%m.%d %H:%M:%S")
+    block = f"{stamp}\n{text}\n\n"
+    with NOTES_FILE.open("a", encoding="utf-8") as f:
+        f.write(block)
+    try:
+        os.chown(NOTES_FILE, NOTES_OWNER_UID, NOTES_OWNER_GID)
+    except PermissionError:
+        pass
+
+
+async def send_telegram(text: str, client: httpx.AsyncClient) -> None:
+    if not TG_BOT_TOKEN:
+        log.info("telegram: skip (TG_BOT_TOKEN not set)")
+        return
+    r = await client.post(
+        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+        json={"chat_id": TG_CHAT_ID, "text": text},
+        timeout=DELIVERY_TIMEOUT,
+    )
+    if not r.is_success:
+        log.warning("telegram: %s %s", r.status_code, r.text[:200])
+
+
+async def send_clipboard(text: str, client: httpx.AsyncClient) -> None:
+    r = await client.post(
+        CLIPBOARD_URL, json={"message": text}, timeout=DELIVERY_TIMEOUT
+    )
+    if not r.is_success:
+        log.warning("clipboard: %s %s", r.status_code, r.text[:200])
+
+
+@app.get("/vtc/health")
+async def health() -> dict:
+    return {"ok": True, "prompt_chars": len(load_prompt())}
+
+
+@app.post("/vtc")
+async def process(
+    request: Request,
+    _auth: None = Depends(check_token),
+) -> JSONResponse:
+    audio, mime = await read_audio(request)
+    log.info("recv audio=%d bytes mime=%s", len(audio), mime)
+
+    client: httpx.AsyncClient = request.app.state.http
+    raw = await transcribe(audio, mime, client)
+    log.info("whisper: %d chars", len(raw))
+    edited = await edit_text(raw, load_prompt(), client)
+    log.info("llm: %d chars", len(edited))
+
+    # Файл-журнал пишем синхронно — это быстрый локальный I/O.
+    append_note(edited)
+    # Доставку (TG + clipboard) отпускаем fire-and-forget: клиент не ждёт сетевых вызовов.
+    asyncio.create_task(send_telegram(edited, client))
+    asyncio.create_task(send_clipboard(edited, client))
+
+    return JSONResponse({"ok": True, "text": edited})
