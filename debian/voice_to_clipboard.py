@@ -53,6 +53,13 @@ CLIPBOARD_URL = os.environ.get("CLIPBOARD_URL", "http://127.0.0.1:8123/clipboard
 # Bearer для входящего webhook (опционально). Если пусто — auth выключена.
 WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN", "")
 
+# Bearer для исходящего POST на Windows Clipboard API (опционально). Если задан —
+# шлём Authorization: Bearer; Windows-слушатель должен требовать тот же токен.
+CLIPBOARD_TOKEN = os.environ.get("CLIPBOARD_TOKEN", "")
+
+# Предел размера входящего аудио — защита от загрузки гигантского тела в память.
+MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", str(25 * 1024 * 1024)))  # 25 MiB
+
 # Таймауты
 WHISPER_TIMEOUT = float(os.environ.get("WHISPER_TIMEOUT", "120"))
 LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "120"))
@@ -74,6 +81,10 @@ log = logging.getLogger("voice2clip")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not LLM_API_KEY:
+        log.warning("LLM_API_KEY не задан — LLM-редактор будет получать 401, доставка сломается")
+    if not WEBHOOK_TOKEN:
+        log.warning("WEBHOOK_TOKEN не задан — входящий /vtc принимается без аутентификации")
     # Один долгоживущий httpx клиент — переиспользует TLS-соединения к opencode.ai
     # и api.telegram.org, экономит handshake на каждом запросе.
     async with httpx.AsyncClient() as client:
@@ -82,6 +93,16 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="voice-to-clipboard", version="1.0", lifespan=lifespan)
+
+# Сильные ссылки на fire-and-forget задачи доставки: без них event loop держит
+# лишь слабую ссылку и GC может убить задачу до завершения (footgun asyncio).
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _fire(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 def load_prompt() -> str:
@@ -102,17 +123,24 @@ async def read_audio(request: Request) -> tuple[bytes, str]:
     - raw body (Content-Type: audio/*)
     """
     ctype = request.headers.get("content-type", "")
+    clen = request.headers.get("content-length", "")
+    if clen.isdigit() and int(clen) > MAX_AUDIO_BYTES:
+        raise HTTPException(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
     if ctype.startswith("multipart/"):
         form = await request.form()
         upload = form.get("file") or form.get("data")
         if not isinstance(upload, UploadFile):
             raise HTTPException(400, "multipart: ожидается поле 'file' или 'data'")
         body = await upload.read()
-        return body, upload.content_type or "audio/mp4"
-    body = await request.body()
+        mime = upload.content_type or "audio/mp4"
+    else:
+        body = await request.body()
+        mime = ctype or "audio/mp4"
     if not body:
         raise HTTPException(400, "пустое тело запроса")
-    return body, ctype or "audio/mp4"
+    if len(body) > MAX_AUDIO_BYTES:
+        raise HTTPException(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
+    return body, mime
 
 
 async def transcribe(audio: bytes, mime: str, client: httpx.AsyncClient) -> str:
@@ -167,8 +195,9 @@ async def send_telegram(text: str, client: httpx.AsyncClient) -> None:
 
 
 async def send_clipboard(text: str, client: httpx.AsyncClient) -> None:
+    headers = {"Authorization": f"Bearer {CLIPBOARD_TOKEN}"} if CLIPBOARD_TOKEN else {}
     r = await client.post(
-        CLIPBOARD_URL, json={"message": text}, timeout=DELIVERY_TIMEOUT
+        CLIPBOARD_URL, json={"message": text}, headers=headers, timeout=DELIVERY_TIMEOUT
     )
     if not r.is_success:
         log.warning("clipboard: %s %s", r.status_code, r.text[:200])
@@ -196,7 +225,7 @@ async def process(
     # Файл-журнал пишем синхронно — это быстрый локальный I/O.
     append_note(edited)
     # Доставку (TG + clipboard) отпускаем fire-and-forget: клиент не ждёт сетевых вызовов.
-    asyncio.create_task(send_telegram(edited, client))
-    asyncio.create_task(send_clipboard(edited, client))
+    _fire(send_telegram(edited, client))
+    _fire(send_clipboard(edited, client))
 
     return JSONResponse({"ok": True, "text": edited})

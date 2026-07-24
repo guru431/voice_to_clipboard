@@ -31,11 +31,27 @@ function Escape-XmlText([string]$s) {
     $s -replace '&','&amp;' -replace '<','&lt;' -replace '>','&gt;' -replace '"','&quot;' -replace "'","&apos;"
 }
 
+# Опциональная аутентификация: если задан $env:CLIPBOARD_TOKEN — требуем от клиента
+# заголовок Authorization: Bearer <token> (тот же токен шлёт debian voice-сервис,
+# см. CLIPBOARD_TOKEN в .env). Если не задан — приём открыт (доверенный LAN).
+$expectedAuth = if ($env:CLIPBOARD_TOKEN) { "Bearer $($env:CLIPBOARD_TOKEN)" } else { $null }
+if ($expectedAuth) { Write-Host "Auth: требуется Bearer-токен" } else { Write-Host "Auth: выключена (CLIPBOARD_TOKEN не задан)" }
+
 while ($listener.IsListening) {
     try {
         $context = $listener.GetContext()
         $request  = $context.Request
         $response = $context.Response
+
+        if ($expectedAuth -and $request.Headers["Authorization"] -ne $expectedAuth) {
+            $response.StatusCode = 401
+            $b401 = [System.Text.Encoding]::UTF8.GetBytes("unauthorized")
+            $response.ContentLength64 = $b401.Length
+            $response.OutputStream.Write($b401, 0, $b401.Length)
+            $response.Close()
+            Write-Host "401 unauthorized (bad/no bearer)" -ForegroundColor Yellow
+            continue
+        }
 
         $reader = New-Object System.IO.StreamReader($request.InputStream)
         $body = $reader.ReadToEnd()
