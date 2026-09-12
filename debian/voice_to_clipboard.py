@@ -32,7 +32,7 @@ WHISPER_URL = os.environ.get("WHISPER_URL", "http://127.0.0.1:8000/v1/audio/tran
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
 
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:4000/v1/chat/completions")
-LLM_MODEL = os.environ.get("LLM_MODEL", "mimo-v2.5")
+LLM_MODEL = os.environ.get("LLM_MODEL", "glm-5.3-flash")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 
 PROMPT_PATH = Path(os.environ.get("PROMPT_PATH", "/opt/voice_to_clipboard/prompt.md"))
