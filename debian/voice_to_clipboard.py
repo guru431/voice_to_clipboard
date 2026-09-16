@@ -31,8 +31,9 @@ from fastapi.responses import JSONResponse
 WHISPER_URL = os.environ.get("WHISPER_URL", "http://127.0.0.1:8000/v1/audio/transcriptions")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
 
+# URL и модель редактора.
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:4000/v1/chat/completions")
-LLM_MODEL = os.environ.get("LLM_MODEL", "glm-5.3-flash")
+LLM_MODEL = os.environ.get("LLM_MODEL", "chat")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 
 PROMPT_PATH = Path(os.environ.get("PROMPT_PATH", "/opt/voice_to_clipboard/prompt.md"))
@@ -85,7 +86,7 @@ async def lifespan(app: FastAPI):
         log.warning("LLM_API_KEY не задан — LLM-редактор будет получать 401, доставка сломается")
     if not WEBHOOK_TOKEN:
         log.warning("WEBHOOK_TOKEN не задан — входящий /vtc принимается без аутентификации")
-    # Один долгоживущий httpx клиент — переиспользует TLS-соединения к opencode.ai
+    # Один долгоживущий httpx клиент — переиспользует соединения к шлюзу
     # и api.telegram.org, экономит handshake на каждом запросе.
     async with httpx.AsyncClient() as client:
         app.state.http = client
