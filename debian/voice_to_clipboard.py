@@ -28,13 +28,19 @@ from fastapi.responses import JSONResponse
 # Config from env
 # ---------------------------------------------------------------------------
 
-WHISPER_URL = os.environ.get("WHISPER_URL", "http://127.0.0.1:8000/v1/audio/transcriptions")
+# URL службы распознавания речи.
+WHISPER_URL = os.environ.get(
+    "WHISPER_URL", "http://127.0.0.1:4000/speech/transcriptions")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
 
 # URL и модель редактора.
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:4000/v1/chat/completions")
 LLM_MODEL = os.environ.get("LLM_MODEL", "chat")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+# Ключ шлюза один на обе услуги: роль `chat` и сквозной маршрут распознавания
+# авторизуются им же. Отдельная переменная оставлена на случай, когда служба
+# речи снова окажется вне шлюза, — тогда сюда кладётся её собственный токен.
+WHISPER_API_KEY = os.environ.get("WHISPER_API_KEY", "") or LLM_API_KEY
 
 PROMPT_PATH = Path(os.environ.get("PROMPT_PATH", "/opt/voice_to_clipboard/prompt.md"))
 
@@ -148,7 +154,10 @@ async def transcribe(audio: bytes, mime: str, client: httpx.AsyncClient) -> str:
     ext = {"audio/mp4": "m4a", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/wav": "wav"}.get(mime, "m4a")
     files = {"file": (f"voice.{ext}", audio, mime)}
     data = {"model": WHISPER_MODEL}
-    r = await client.post(WHISPER_URL, files=files, data=data, timeout=WHISPER_TIMEOUT)
+    # Заголовок ставится только при наличии ключа.
+    headers = {"Authorization": f"Bearer {WHISPER_API_KEY}"} if WHISPER_API_KEY else {}
+    r = await client.post(WHISPER_URL, files=files, data=data,
+                          headers=headers, timeout=WHISPER_TIMEOUT)
     r.raise_for_status()
     return r.json()["text"].strip()
 
