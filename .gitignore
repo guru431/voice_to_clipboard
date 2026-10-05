@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+.env
+
+# локальные настройки Claude Code (.env — с ключами)
+.claude/
