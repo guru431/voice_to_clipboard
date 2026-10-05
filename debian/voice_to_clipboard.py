@@ -2,7 +2,7 @@
 
 Сервис распознавания, редактирования и доставки диктовок.
 Слушает HTTP, принимает голосовой файл (raw body или multipart `file`),
-прогоняет через Whisper (STT) → OpenCode Go (редактор) и доставляет результат:
+прогоняет через Whisper (STT) → LLM-редактор (оба — через шлюз) и доставляет результат:
   • append в файл-журнал (NextCloud user folder),
   • сообщение в Telegram,
   • POST на Windows Clipboard API.
@@ -20,8 +20,11 @@ from pathlib import Path
 from typing import Annotated
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
+# Форма отдаёт базовый тип Starlette: fastapi.UploadFile — его подкласс, и проверка
+# по нему отвергала любой файл из multipart.
+from starlette.datastructures import UploadFile
 
 
 # ---------------------------------------------------------------------------
@@ -134,12 +137,13 @@ async def read_audio(request: Request) -> tuple[bytes, str]:
     if clen.isdigit() and int(clen) > MAX_AUDIO_BYTES:
         raise HTTPException(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
     if ctype.startswith("multipart/"):
-        form = await request.form()
-        upload = form.get("file") or form.get("data")
-        if not isinstance(upload, UploadFile):
-            raise HTTPException(400, "multipart: ожидается поле 'file' или 'data'")
-        body = await upload.read()
-        mime = upload.content_type or "audio/mp4"
+        # Контекст закрывает временные файлы формы после чтения.
+        async with request.form() as form:
+            upload = form.get("file") or form.get("data")
+            if not isinstance(upload, UploadFile):
+                raise HTTPException(400, "multipart: ожидается поле 'file' или 'data'")
+            body = await upload.read()
+            mime = upload.content_type or "audio/mp4"
     else:
         body = await request.body()
         mime = ctype or "audio/mp4"

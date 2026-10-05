@@ -1,0 +1,4 @@
+# Тесты гоняются с корня проекта интерпретатором .venv (команды — CLAUDE.md, раздел «Тесты»).
+-r debian/requirements.txt
+pytest
+pytest-timeout

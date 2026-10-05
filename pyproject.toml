@@ -1,0 +1,10 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Сервис лежит в debian/ плоским модулем — так его запускает uvicorn на проде.
+pythonpath = ["debian"]
+markers = [
+    "integration: ходит в сеть, к шлюзу, Whisper или Telegram, либо дольше секунды",
+    "manual: запускается руками",
+]
+addopts = "-m 'not integration and not manual'"
+timeout = 30

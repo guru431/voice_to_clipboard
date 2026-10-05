@@ -5,8 +5,9 @@
 ## Цепочка
 
 1. Клиент (Tasker на Android Pixel) шлёт `POST` с аудио (`Content-Type: audio/mp4`, raw body) на endpoint сервиса.
-2. Сервис → Whisper STT (`asr.example.test:8000`).
-3. Текст → OpenCode Go LLM (`kimi-k2.6`) с промптом-редактором ([prompt.md](prompt.md)).
+2. Сервис → распознавание через шлюз LiteLLM на debian (`voice.example.test:4000/speech/transcriptions` —
+   сквозной маршрут к Whisper на сервер распознавания; так обращение попадает в учёт и арбитраж слотов карты).
+3. Текст → LLM-редактор через тот же шлюз (роль `chat`) с промптом-редактором ([prompt.md](prompt.md)).
 4. Параллельно:
    - append в `/var/lib/voice_to_clipboard/notes.md`,
    - `sendMessage` в Telegram в настроенный чат,
@@ -59,6 +60,7 @@ sudo systemctl enable --now voice-to-clipboard
 ```bash
 curl -X POST http://voice.example.test:43171/vtc \
   -H 'Content-Type: audio/mp4' \
+  -H "Authorization: Bearer $WEBHOOK_TOKEN" \
   --data-binary @sample.m4a \
   -i
 ```
@@ -88,7 +90,4 @@ curl -X POST http://voice.example.test:43171/vtc \
 
 ## Не сделано (на будущее)
 
-- **Публичный HTTPS endpoint.** Если хочется ходить с телефона из интернета —
-  направьте запросы с HTTPS-прокси на FastAPI.
-  Тогда же стоит включить `WEBHOOK_TOKEN`.
 - **Авто-удаление старых записей** в `Voice_to_Clipboard.md` (сейчас файл растёт безгранично).

@@ -1,14 +1,20 @@
-﻿
+﻿# Ставит задачу Voice_to_Clipboard на work. Запускать от имени пользователя в PowerShell
+# «от администратора».
+#
+# Слушатель кладёт текст в буфер обмена и показывает toast — то и другое существует только
+# в интерактивной сессии пользователя. Поэтому задача стартует при его входе и работает в
+# его сессии (Interactive): пароль не нужен и нигде не хранится. Прежний вариант ставил
+# задачу «при старте» с паролем, который передавался открытым текстом в -password.
+# RunLevel Highest — HttpListener'у на префиксе http://+:8123/ нужны права администратора.
+
 $t_dir	= '\'
 $t_name	= 'Voice_to_Clipboard'
 $t_exe	= 'powershell'
-$t_arg	= '-f \"%UserProfile%\Voice_to_Clipboard.ps1\"'
-# $t_date	= '01/01/2020'
-# $t_time	= '12:00'
-$t_unit = 'onstart'
-# $t_int	= '1'
+$t_arg	= '-f "%UserProfile%\Voice_to_Clipboard.ps1"'
+$t_user	= "$env:userdomain\$env:username"
 
-# schtasks /create /tn "$t_dir$t_name" /rl highest /tr "$t_exe $t_arg" /sd $t_date /st $t_time /sc $t_unit /mo $t_int /f
-schtasks /create /tn "$t_dir$t_name" /rl highest /tr "$t_exe $t_arg" /sc $t_unit /f
-Set-ScheduledTask -TaskPath $t_dir -TaskName $t_name -Settings $(New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -DisallowHardTerminate)
-Set-ScheduledTask -TaskPath $t_dir -TaskName $t_name -user "$env:userdomain\$env:username" -password $(Get-Credential -Credential $env:userdomain\$env:username).GetNetworkCredential().Password
+Register-ScheduledTask -TaskPath $t_dir -TaskName $t_name -Force `
+	-Action $(New-ScheduledTaskAction -Execute $t_exe -Argument $t_arg) `
+	-Trigger $(New-ScheduledTaskTrigger -AtLogOn -User $t_user) `
+	-Principal $(New-ScheduledTaskPrincipal -UserId $t_user -LogonType Interactive -RunLevel Highest) `
+	-Settings $(New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -DisallowHardTerminate)
