@@ -4,7 +4,7 @@
 
 ## Цепочка
 
-1. Клиент (Tasker на Android Pixel) шлёт `POST` с аудио (`Content-Type: audio/mp4`, raw body) на endpoint сервиса.
+1. Клиент (Automate на Android, Shortcuts на iOS) шлёт `POST` с аудио (raw body) на endpoint сервиса.
 2. Сервис → распознавание через шлюз LiteLLM на debian (`voice.example.test:4000/speech/transcriptions` —
    сквозной маршрут к Whisper на сервер распознавания; так обращение попадает в учёт и арбитраж слотов карты).
 3. Текст → LLM-редактор через тот же шлюз (роль `chat`) с промптом-редактором ([prompt.md](prompt.md)).
