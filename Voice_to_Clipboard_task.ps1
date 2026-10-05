@@ -1,5 +1,5 @@
 ﻿# Ставит задачу Voice_to_Clipboard на work. Запускать от имени пользователя в PowerShell
-# «от администратора».
+# «от администратора» либо удалённо от администратора с -User <компьютер\пользователь>.
 #
 # Слушатель кладёт текст в буфер обмена и показывает toast — то и другое существует только
 # в интерактивной сессии пользователя. Поэтому задача стартует при его входе и работает в
@@ -7,11 +7,13 @@
 # задачу «при старте» с паролем, который передавался открытым текстом в -password.
 # RunLevel Highest — HttpListener'у на префиксе http://+:8123/ нужны права администратора.
 
+param([string]$User = "$env:userdomain\$env:username")
+
 $t_dir	= '\'
 $t_name	= 'Voice_to_Clipboard'
 $t_exe	= 'powershell'
 $t_arg	= '-f "%UserProfile%\Voice_to_Clipboard.ps1"'
-$t_user	= "$env:userdomain\$env:username"
+$t_user	= $User
 
 Register-ScheduledTask -TaskPath $t_dir -TaskName $t_name -Force `
 	-Action $(New-ScheduledTaskAction -Execute $t_exe -Argument $t_arg) `
