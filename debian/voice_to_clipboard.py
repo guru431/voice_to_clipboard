@@ -134,23 +134,32 @@ async def read_audio(request: Request) -> tuple[bytes, str]:
     """
     ctype = request.headers.get("content-type", "")
     clen = request.headers.get("content-length", "")
+
+    def reject(status: int, detail: str, extra: str = "") -> HTTPException:
+        # В журнал — чем был запрос: по одной строке «400 Bad Request» не понять, что
+        # прислал клиент (Shortcuts на iOS слал пустое тело, 2026-10-06).
+        log.warning("reject %d «%s»: content-type=%r content-length=%r ua=%r%s",
+                    status, detail, ctype, clen, request.headers.get("user-agent", ""), extra)
+        return HTTPException(status, detail)
+
     if clen.isdigit() and int(clen) > MAX_AUDIO_BYTES:
-        raise HTTPException(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
+        raise reject(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
     if ctype.startswith("multipart/"):
         # Контекст закрывает временные файлы формы после чтения.
         async with request.form() as form:
             upload = form.get("file") or form.get("data")
             if not isinstance(upload, UploadFile):
-                raise HTTPException(400, "multipart: ожидается поле 'file' или 'data'")
+                raise reject(400, "multipart: ожидается поле 'file' или 'data'",
+                             f" поля={list(form.keys())!r}")
             body = await upload.read()
             mime = upload.content_type or "audio/mp4"
     else:
         body = await request.body()
         mime = ctype or "audio/mp4"
     if not body:
-        raise HTTPException(400, "пустое тело запроса")
+        raise reject(400, "пустое тело запроса")
     if len(body) > MAX_AUDIO_BYTES:
-        raise HTTPException(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
+        raise reject(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
     return body, mime
 
 
