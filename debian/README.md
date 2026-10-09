@@ -5,8 +5,8 @@
 ## Цепочка
 
 1. Клиент (Automate на Android, Shortcuts на iOS) шлёт `POST` с аудио (raw body) на endpoint сервиса.
-2. Сервис → распознавание через шлюз LiteLLM на debian (`voice.example.test:4000/speech/transcriptions` —
-   сквозной маршрут к Whisper на сервер распознавания; так обращение попадает в учёт и арбитраж слотов карты).
+2. Сервис → распознавание через шлюз LiteLLM (`gateway.example.test:4000/speech/transcriptions` —
+   сквозной маршрут к Whisper на шлюз; так обращение попадает в учёт и арбитраж слотов карты).
 3. Текст → LLM-редактор через тот же шлюз (роль `chat`) с промптом-редактором ([prompt.md](prompt.md)).
 4. Параллельно:
    - append в `/var/lib/voice_to_clipboard/notes.md`,
