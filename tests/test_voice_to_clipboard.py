@@ -4,7 +4,10 @@
 то, что сервис достаёт из запроса и что отвечает клиенту.
 """
 
+import asyncio
+
 import pytest
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 import voice_to_clipboard as vtc
@@ -79,3 +82,23 @@ def test_rejects_over_limit(client, received, monkeypatch):
     r = client.post("/vtc", content=b"AUDIO", headers={"Content-Type": "audio/mp4"})
     assert r.status_code == 413
     assert received == {}
+
+
+# Находка 2026-10-10: без Content-Length (chunked) предел проверялся только после того,
+# как всё тело уже прочитано в память.
+@pytest.mark.parametrize("ctype", ["audio/mp4", "multipart/form-data; boundary=x"])
+def test_chunked_over_limit_stops_reading(monkeypatch, ctype):
+    monkeypatch.setattr(vtc, "MAX_AUDIO_BYTES", 10)
+    pulled = 0
+
+    async def receive():
+        nonlocal pulled
+        pulled += 1
+        return {"type": "http.request", "body": b"x" * 4, "more_body": pulled < 100}
+
+    scope = {"type": "http", "method": "POST", "path": "/vtc",
+             "headers": [(b"content-type", ctype.encode())]}
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(vtc.read_audio(Request(scope, receive)))
+    assert e.value.status_code == 413
+    assert pulled == 3

@@ -8,13 +8,15 @@
 # RunLevel Highest — HttpListener'у на префиксе http://+:8123/ нужны права администратора.
 # -WindowStyle Hidden — иначе в сессии пользователя висит консоль слушателя (при входе она
 # мелькает на долю секунды). Остановить — «Завершить» в Планировщике или Stop-ScheduledTask.
+# -ExecutionPolicy Bypass — при политике Restricted задача числилась бы запущенной, а скрипт
+# слушателя не выполнялся бы вовсе.
 
 param([string]$User = "$env:userdomain\$env:username")
 
 $t_dir	= '\'
 $t_name	= 'Voice_to_Clipboard'
 $t_exe	= 'powershell'
-$t_arg	= '-NoProfile -WindowStyle Hidden -f "%UserProfile%\Voice_to_Clipboard.ps1"'
+$t_arg	= '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -f "%UserProfile%\Voice_to_Clipboard.ps1"'
 $t_user	= $User
 
 Register-ScheduledTask -TaskPath $t_dir -TaskName $t_name -Force `

@@ -3,13 +3,13 @@ $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://+:$port/clipboard/")
 $listener.Start()
 
-Write-Host "Clipboard server started on port $port. Waiting for n8n..."
+Write-Host "Clipboard server started on port $port. Waiting for voice-to-clipboard..."
 
-# Корректное завершение при Ctrl+C или остановке процесса
-$null = Register-ObjectEvent -InputObject ([Console]) -EventName CancelKeyPress -Action {
-    $event.Cancel = $true
-    $listener.Stop()
-}
+# Предел тела запроса: текст от debian-сервиса занимает килобайты.
+$maxBodyBytes = 1MB
+
+# Остановить listener при необработанной ошибке. Ctrl+C и остановку задачи отдельно не
+# ловим: процесс завершается, и порт освобождается вместе с ним.
 trap { $listener.Stop(); break }
 
 # Для уведомлений — пробуем BurntToast (если установлен) или встроенный toast
@@ -53,9 +53,25 @@ while ($listener.IsListening) {
             continue
         }
 
-        $reader = New-Object System.IO.StreamReader($request.InputStream)
-        $body = $reader.ReadToEnd()
-        $reader.Close()
+        # ReadToEnd принял бы и удержал в памяти тело любого размера. Без Content-Length
+        # (chunked) предел проверяется по мере чтения.
+        $tooLarge = $request.ContentLength64 -gt $maxBodyBytes
+        $ms = New-Object System.IO.MemoryStream
+        $chunk = New-Object byte[] 65536
+        while (-not $tooLarge -and ($n = $request.InputStream.Read($chunk, 0, $chunk.Length)) -gt 0) {
+            $ms.Write($chunk, 0, $n)
+            $tooLarge = $ms.Length -gt $maxBodyBytes
+        }
+        if ($tooLarge) {
+            $response.StatusCode = 413
+            $b413 = [System.Text.Encoding]::UTF8.GetBytes("payload too large")
+            $response.ContentLength64 = $b413.Length
+            $response.OutputStream.Write($b413, 0, $b413.Length)
+            $response.Close()
+            Write-Host "413 payload too large (limit $maxBodyBytes bytes)" -ForegroundColor Yellow
+            continue
+        }
+        $body = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
 
         if ($body.Trim()) {
             try {
@@ -104,7 +120,7 @@ while ($listener.IsListening) {
             }
         }
 
-        # Ответ n8n
+        # Ответ отправителю
         $buffer = [System.Text.Encoding]::UTF8.GetBytes("OK")
         $response.ContentLength64 = $buffer.Length
         $response.OutputStream.Write($buffer, 0, $buffer.Length)

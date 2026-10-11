@@ -8,10 +8,10 @@
 2. Сервис → распознавание через шлюз LiteLLM (`gateway.example.test:4000/speech/transcriptions` —
    сквозной маршрут к Whisper на шлюз; так обращение попадает в учёт и арбитраж слотов карты).
 3. Текст → LLM-редактор через тот же шлюз (роль `chat`) с промптом-редактором ([prompt.md](prompt.md)).
-4. Параллельно:
-   - append в `/var/lib/voice_to_clipboard/notes.md`,
-   - `sendMessage` в Telegram в настроенный чат,
-   - `POST` на Windows Clipboard API (`clipboard.example.test:8123/clipboard/`).
+4. Доставка:
+   - append в `/var/lib/voice_to_clipboard/notes.md` до ответа клиенту
+   - параллельно и без ожидания — `sendMessage` в Telegram в настроенный чат и `POST` на
+     Windows Clipboard API (`clipboard.example.test:8123/clipboard/`).
 
 ## Файлы
 
@@ -80,9 +80,16 @@ curl -X POST http://voice.example.test:43171/vtc \
 настроек. Для буфера продублируйте `CLIPBOARD_TOKEN` в окружении пользователя Windows, для
 телефона добавьте `WEBHOOK_TOKEN` в заголовок `Authorization: Bearer …`.
 
-## Переключение клиента (Android Tasker)
+## Адрес для клиентов
 
-Укажите URL своего сервиса и настройте отправку POST с сырым аудио.
+Клиенты (Automate на Android, ярлык Shortcuts на iOS — см. CLAUDE.md проекта) шлют на:
+
+- из LAN: `http://voice.example.test:43171/vtc`
+- через интернет: `https://voice.example.test/vtc` через настроенный HTTPS-прокси.
+
+Тело — raw audio bytes с `Content-Type: audio/mp4` (или multipart с полем `file`/`data`), не больше
+`MAX_AUDIO_BYTES` (25 MiB). Если в `.env` задан `WEBHOOK_TOKEN` — плюс
+`Authorization: Bearer <WEBHOOK_TOKEN>`.
 
 ## Откат
 

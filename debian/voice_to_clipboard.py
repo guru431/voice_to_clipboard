@@ -144,9 +144,21 @@ async def read_audio(request: Request) -> tuple[bytes, str]:
 
     if clen.isdigit() and int(clen) > MAX_AUDIO_BYTES:
         raise reject(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
+    # Тело читается потоком с накопительным пределом: без Content-Length (chunked)
+    # проверка выше не срабатывает, а request.body() держал бы в памяти всё присланное.
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > MAX_AUDIO_BYTES:
+            raise reject(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
+    body = bytes(data)
     if ctype.startswith("multipart/"):
+        # Поток запроса уже прочитан — форма разбирается из сохранённого тела.
+        async def replay() -> dict:
+            return {"type": "http.request", "body": body, "more_body": False}
+
         # Контекст закрывает временные файлы формы после чтения.
-        async with request.form() as form:
+        async with Request(request.scope, replay).form() as form:
             upload = form.get("file") or form.get("data")
             if not isinstance(upload, UploadFile):
                 raise reject(400, "multipart: ожидается поле 'file' или 'data'",
@@ -154,12 +166,9 @@ async def read_audio(request: Request) -> tuple[bytes, str]:
             body = await upload.read()
             mime = upload.content_type or "audio/mp4"
     else:
-        body = await request.body()
         mime = ctype or "audio/mp4"
     if not body:
         raise reject(400, "пустое тело запроса")
-    if len(body) > MAX_AUDIO_BYTES:
-        raise reject(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
     return body, mime
 
 
@@ -242,11 +251,11 @@ async def process(
     client: httpx.AsyncClient = request.app.state.http
     raw = await transcribe(audio, mime, client)
     log.info("whisper: %d chars", len(raw))
-    edited = await edit_text(raw, load_prompt(), client)
+    edited = await edit_text(raw, await asyncio.to_thread(load_prompt), client)
     log.info("llm: %d chars", len(edited))
 
-    # Файл-журнал пишем синхронно — это быстрый локальный I/O.
-    append_note(edited)
+    # Файловый ввод-вывод — в потоке: запись журнала и chown не держат event loop.
+    await asyncio.to_thread(append_note, edited)
     # Доставку (TG + clipboard) отпускаем fire-and-forget: клиент не ждёт сетевых вызовов.
     _fire(send_telegram(edited, client))
     _fire(send_clipboard(edited, client))
