@@ -33,8 +33,8 @@ from starlette.datastructures import UploadFile
 
 # URL службы распознавания речи.
 WHISPER_URL = os.environ.get(
-    "WHISPER_URL", "http://127.0.0.1:4000/speech/transcriptions")
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+    "WHISPER_URL", "http://127.0.0.1:4000/speech/lite/transcriptions")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "gigaam-v3")
 
 # URL и модель редактора.
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:4000/v1/chat/completions")
