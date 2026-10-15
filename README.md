@@ -1,0 +1,58 @@
+# voice_to_clipboard
+
+Диктовка с телефона: аудио распознаётся (GigaAM v3), текст правит LLM-редактор, а результат
+попадает в буфер обмена на компьютере Windows (с всплывающим уведомлением), в Telegram и в журнал
+в NextCloud.
+
+## Из чего состоит
+
+| Часть | Где работает | Что делает |
+|---|---|---|
+| `debian/` | debian voice.example.test | FastAPI-сервис: приём аудио `POST /vtc`, распознавание, LLM, рассылка; `GET /vtc/health` |
+| `Voice_to_Clipboard.ps1` | Windows clipboard.example.test | приёмник `:8123/clipboard/` → буфер обмена и toast |
+| `Voice_to_Clipboard_task.ps1` | Windows | ставит задачу `Voice_to_Clipboard` при входе пользователя |
+
+В `debian/`: `voice_to_clipboard.py` (сервис), `prompt.md` (промпт редактора),
+`voice-to-clipboard.service` (systemd), `voice-to-clipboard.env.example` (образец настроек),
+`requirements.txt`, `README.md` (первичная установка). Тесты — `tests/`.
+
+Клиенты — Automate на Android и ярлык Shortcuts на iOS: шлют аудио на `https://voice.example.test/vtc` с
+заголовком `Authorization: Bearer <WEBHOOK_TOKEN>`. Копии клиентов с токеном в этот репозиторий
+не кладутся.
+
+## Тесты
+
+```bash
+.venv/Scripts/python -m pytest -q             # быстрый набор
+.venv/Scripts/python -m pytest <путь> -q      # точечно
+```
+
+Тесты проверяют приём аудио на `POST /vtc` и `/vtc/health`, внешние вызовы подменены.
+Окружение — `.venv` на Python 3.13, как на проде; собирается `venv` + `pip`, а не uv (порядок —
+[CLAUDE.md](CLAUDE.md), раздел «Тесты»):
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements-dev.txt
+```
+
+## Деплой
+
+- debian: первичная установка — [debian/README.md](debian/README.md); обновление — rsync `debian/`
+  в `/opt/voice_to_clipboard/` (+ `pip install -r requirements.txt`, если менялись) и
+  `systemctl restart voice-to-clipboard`, затем сверить боевой `.py` с git.
+- work: скопировать `Voice_to_Clipboard.ps1` в профиль пользователя и перезапустить задачу.
+  Слушатель должен жить в сессии пользователя, а не в session 0.
+
+## Где работает
+
+- debian voice.example.test: `/opt/voice_to_clipboard/`, служба `voice-to-clipboard.service`, порт
+  43171, снаружи — `https://voice.example.test/vtc` (Apache `ProxyPass`). Секреты —
+  `/etc/voice_to_clipboard/voice_to_clipboard.env`.
+- Windows clipboard.example.test: `%UserProfile%\Voice_to_Clipboard.ps1`, порт 8123.
+- Распознавание и LLM — через шлюз LiteLLM на шлюз (маршрут `/speech/lite/transcriptions` и роль
+  `chat`, ключ `ключ API шлюза`).
+
+## Документы
+
+- [CLAUDE.md](CLAUDE.md) — части, деплой, внешние зависимости, правила; [AGENTS.md](AGENTS.md) — памятка.
