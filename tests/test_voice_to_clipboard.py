@@ -6,6 +6,7 @@
 
 import asyncio
 
+import httpx
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
@@ -75,6 +76,30 @@ def test_rejects_bad_request(client, received, kwargs):
     r = client.post("/vtc", **kwargs)
     assert r.status_code == 400
     assert received == {}
+
+
+@pytest.mark.parametrize("auth, status", [
+    ("Bearer secret", 200), ("Bearer wrong", 401), (None, 401), ("Bearer sécret".encode(), 401),
+], ids=["ok", "wrong", "missing", "non-ascii"])
+def test_webhook_token(client, monkeypatch, auth, status):
+    monkeypatch.setattr(vtc, "WEBHOOK_TOKEN", "secret")
+    headers = {"Content-Type": "audio/mp4"} | ({"Authorization": auth} if auth else {})
+    r = client.post("/vtc", content=b"AUDIO", headers=headers)
+    assert r.status_code == status
+
+
+# Находка 2026-10-17: сетевая ошибка доставки (work выключен, Telegram недоступен)
+# не попадала в журнал сервиса — оставалось только «Task exception was never retrieved».
+def test_delivery_failure_is_logged(caplog):
+    async def send_clipboard():
+        raise httpx.ConnectError("All connection attempts failed")
+
+    async def main():
+        vtc._fire(send_clipboard())
+        await asyncio.gather(*vtc._background_tasks, return_exceptions=True)
+
+    asyncio.run(main())
+    assert "send_clipboard: ConnectError('All connection attempts failed')" in caplog.text
 
 
 def test_rejects_over_limit(client, received, monkeypatch):

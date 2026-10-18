@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import sys
@@ -110,9 +111,17 @@ _background_tasks: set[asyncio.Task] = set()
 
 
 def _fire(coro) -> None:
-    task = asyncio.create_task(coro)
+    task = asyncio.create_task(coro, name=coro.__name__)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
+    task.add_done_callback(_log_failure)
+
+
+def _log_failure(task: asyncio.Task) -> None:
+    # Сетевая ошибка доставки (work выключен, Telegram недоступен) иначе видна
+    # только как «Task exception was never retrieved» без имени доставки.
+    if not task.cancelled() and (exc := task.exception()):
+        log.warning("%s: %r", task.get_name(), exc)
 
 
 def load_prompt() -> str:
@@ -123,7 +132,8 @@ def check_token(authorization: Annotated[str | None, Header()] = None) -> None:
     if not WEBHOOK_TOKEN:
         return
     expected = f"Bearer {WEBHOOK_TOKEN}"
-    if authorization != expected:
+    # Сравнение за постоянное время; байты — compare_digest не принимает строки с не-ASCII.
+    if not hmac.compare_digest((authorization or "").encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="bad bearer token")
 
 
@@ -237,7 +247,7 @@ async def send_clipboard(text: str, client: httpx.AsyncClient) -> None:
 
 @app.get("/vtc/health")
 async def health() -> dict:
-    return {"ok": True, "prompt_chars": len(load_prompt())}
+    return {"ok": True, "prompt_chars": len(await asyncio.to_thread(load_prompt))}
 
 
 @app.post("/vtc")
