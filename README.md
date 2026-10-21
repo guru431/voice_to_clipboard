@@ -25,9 +25,11 @@
 ```bash
 .venv/Scripts/python -m pytest -q             # быстрый набор
 .venv/Scripts/python -m pytest <путь> -q      # точечно
+powershell -NoProfile -Command "Invoke-Pester -Path tests"
 ```
 
-Тесты проверяют приём аудио на `POST /vtc` и `/vtc/health`, внешние вызовы подменены.
+pytest проверяет сервис (приём, распознавание и редактуру, доставки, карточки) с подменённой сетью,
+Pester — слушатель буфера обмена. Живые проверки через шлюз и приёмка цепочки — `tests/test_live.py`.
 Окружение — `.venv` на Python 3.13, как на проде; собирается `venv` + `pip`, а не uv (порядок —
 [CLAUDE.md](CLAUDE.md), раздел «Тесты»):
 
@@ -38,11 +40,14 @@ python -m venv .venv
 
 ## Деплой
 
-- debian: первичная установка — [debian/README.md](debian/README.md); обновление — rsync `debian/`
-  в `/opt/voice_to_clipboard/` (+ `pip install -r requirements.txt`, если менялись) и
-  `systemctl restart voice-to-clipboard`, затем сверить боевой `.py` с git.
+- debian: первичная установка, обновление и откат — [debian/README.md](debian/README.md); затем
+  сверить боевые файлы с git.
 - work: скопировать `Voice_to_Clipboard.ps1` в профиль пользователя и перезапустить задачу.
-  Слушатель должен жить в сессии пользователя, а не в session 0.
+  Слушатель должен жить в сессии пользователя, а не в session 0, и требует переменную
+  `CLIPBOARD_TOKEN` пользователя — тот же токен, что у сервиса на debian.
+
+Параметры диктовки (`mode`, `to`, `Idempotency-Key`), карточки `GET /vtc/<id>`, повтор без аудио и
+статистика — раздел «API для клиентов» в [debian/README.md](debian/README.md).
 
 ## Где работает
 

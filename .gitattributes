@@ -2,6 +2,9 @@
 *.py            text eol=lf
 *.service       text eol=lf
 *.sh            text eol=lf
+# Весь каталог сервиса уходит на debian через git archive: при core.autocrlf=true промпты,
+# requirements и шаблон env (а с ним EnvironmentFile) иначе приехали бы с CRLF.
+debian/**       text eol=lf
 
 # PowerShell на Windows (work) — только CRLF и UTF-8 с BOM, см. CLAUDE.md.
 # Правило стоит последним: при нескольких совпадениях выигрывает последнее.

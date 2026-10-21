@@ -2,6 +2,3 @@
 -r debian/requirements.txt
 pytest
 pytest-timeout
-# starlette 0.41.3 (под fastapi 0.115.6) обращается в TestClient к алиасу anyio.abc.BlockingPortal:
-# с anyio 4.15 он устарел, без него набор падает на импорте. Снять вместе с подъёмом fastapi.
-anyio<5

@@ -1,4 +1,7 @@
-fastapi==0.115.6
+fastapi==0.142.4
+# Явно: FastAPI ограничивает Starlette только снизу (>=0.46). Ниже 0.47.2 разбор multipart
+# писал временный файл прямо в event loop (GHSA-2c2j-9gv5-cj73).
+starlette==1.7.0
 uvicorn[standard]==0.34.0
 httpx==0.28.1
 python-multipart==0.0.32

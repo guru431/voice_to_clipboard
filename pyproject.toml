@@ -8,3 +8,6 @@ markers = [
 ]
 addopts = "-m 'not integration and not manual'"
 timeout = 30
+# Starlette 1.x хочет для TestClient форк httpx2; сервис на проде работает на httpx,
+# и тесты гоняют его же.
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient` is deprecated"]
