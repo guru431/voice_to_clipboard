@@ -24,3 +24,14 @@ Register-ScheduledTask -TaskPath $t_dir -TaskName $t_name -Force `
 	-Trigger $(New-ScheduledTaskTrigger -AtLogOn -User $t_user) `
 	-Principal $(New-ScheduledTaskPrincipal -UserId $t_user -LogonType Interactive -RunLevel Highest) `
 	-Settings $(New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -DisallowHardTerminate)
+
+# Ярлык «Вернуть диктовку» в меню «Пуск» того же пользователя: выбор одной из последних диктовок
+# обратно в буфер (Voice_to_Clipboard.ps1 -Restore). Профиль — по SID: установщик может работать
+# от другой учётки (по SSH).
+$sid = (New-Object Security.Principal.NTAccount($t_user)).Translate([Security.Principal.SecurityIdentifier]).Value
+$profileDir = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut("$profileDir\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Вернуть диктовку.lnk")
+$lnk.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$profileDir\Voice_to_Clipboard.ps1`" -Restore"
+$lnk.Description = 'Вернуть одну из последних диктовок в буфер обмена'
+$lnk.Save()

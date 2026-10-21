@@ -1,8 +1,11 @@
 ﻿# Приёмник буфера обмена на work: POST {"message": "...", "seq": N, "id": "..."} от debian-сервиса
 # voice_to_clipboard → Set-Clipboard + toast. Ответ — JSON {ok, applied, ...}: по нему сервис
 # отличает запись в буфер от отказа и от устаревшей диктовки.
+# -Restore — не слушатель, а выбор одной из последних диктовок обратно в буфер (ярлык «Вернуть
+# диктовку» в меню «Пуск», его ставит Voice_to_Clipboard_task.ps1).
 # Тесты (tests/Voice_to_Clipboard.Tests.ps1) dot-source'ят файл ради функций: тогда слушатель
 # не запускается.
+param([switch]$Restore)
 $dotSourced = $MyInvocation.InvocationName -eq '.'
 
 $port = 8123
@@ -11,6 +14,16 @@ $maxBodyBytes = 1MB
 # Срок приёма тела: цикл слушателя один, и медленный отправитель держал бы его сколько угодно.
 # Сервис шлёт килобайты по LAN за миллисекунды.
 $bodyTimeoutMs = 5000
+# Диктовки, не дошедшие до буфера, пока слушатель не работал, сервис отдаёт по этому адресу;
+# слушатель забирает их при старте и раз в $pendingEveryMs.
+$pendingUrl = $env:VTC_PENDING_URL
+$pendingEveryMs = 300000
+# Сам в буфер — только самая свежая из них, моложе стольких секунд и только при старте: позже
+# пользователь уже работает с буфером, и запоздалая диктовка затёрла бы его.
+$autoApplyMaxAgeS = 600
+# История диктовок приложения (не произвольного содержимого буфера) для «Вернуть диктовку».
+$historyPath = Join-Path $env:LOCALAPPDATA 'Voice_to_Clipboard\history.json'
+$historyMax = 20
 
 # HtmlEncode без зависимости от System.Web
 function Escape-XmlText([string]$s) {
@@ -56,7 +69,7 @@ function Get-Dictation([string]$ContentType, [byte[]]$Bytes) {
     $body = [Text.Encoding]::UTF8.GetString($Bytes)
     if (-not $body.Trim()) { return @{ Status = 400; Error = 'empty body' } }
     $type = $ContentType.Split(';')[0].Trim().ToLowerInvariant()
-    if ($type -eq 'text/plain') { return @{ Status = 200; Text = $body; Seq = $null } }
+    if ($type -eq 'text/plain') { return @{ Status = 200; Text = $body; Seq = $null; Id = $null } }
     if ($type -ne 'application/json') { return @{ Status = 415; Error = "unsupported content-type '$type'" } }
     try { $json = $body | ConvertFrom-Json } catch { return @{ Status = 400; Error = 'bad json' } }
     if ($json -isnot [System.Management.Automation.PSCustomObject]) { return @{ Status = 400; Error = 'json object expected' } }
@@ -64,7 +77,32 @@ function Get-Dictation([string]$ContentType, [byte[]]$Bytes) {
     if ($text -isnot [string] -or -not $text.Trim()) { return @{ Status = 400; Error = "'message' must be a non-empty string" } }
     $seq = $json.seq
     if ($null -ne $seq -and $seq -isnot [int] -and $seq -isnot [long]) { return @{ Status = 400; Error = "'seq' must be an integer" } }
-    @{ Status = 200; Text = $text; Seq = $seq }
+    @{ Status = 200; Text = $text; Seq = $seq; Id = [string]$json.id }
+}
+
+function Read-History([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    try { @(([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json).items) }
+    catch { Write-Host "История не читается: $($_.Exception.Message)" -ForegroundColor Yellow; @() }
+}
+
+# Новые записи — в начало, без повторов по id (диктовка могла прийти и напрямую, и из очереди),
+# не больше $Max. Запись через временный файл: «Вернуть диктовку» читает историю в любой момент.
+function Add-History([string]$Path, [object[]]$Items, [int]$Max) {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $keep = @(@($Items) + @(Read-History $Path) |
+        Sort-Object { [long]$_.seq } -Descending |
+        Where-Object { -not $_.id -or $seen.Add([string]$_.id) } |
+        Select-Object -First $Max)
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [IO.File]::WriteAllText("$Path.tmp", (ConvertTo-Json @{ items = $keep } -Depth 3), (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath "$Path.tmp" -Destination $Path -Force
+}
+
+function Add-HistorySafe([hashtable]$State, [object[]]$Items) {
+    try { Add-History $State.HistoryPath $Items $State.HistoryMax }
+    catch { Write-Host "История не записана: $($_.Exception.Message)" -ForegroundColor Yellow }
 }
 
 # Буфер бывает занят другим процессом: несколько попыток, затем ошибка наружу. Без
@@ -116,8 +154,12 @@ function Show-ToastSafe([string]$Title, [string]$Text) {
 function Invoke-Dictation([hashtable]$Dictation, [hashtable]$State) {
     $text = $Dictation.Text
     $seq = $Dictation.Seq
+    # seq сервиса — микросекунды эпохи; у диктовки без него в истории — то же от текущего времени.
+    $entry = @{ id = $Dictation.Id; received = (Get-Date).ToString('s'); text = $text
+                seq = $(if ($null -ne $seq) { $seq } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000 }) }
     if ($null -ne $seq -and $seq -le $State.LastSeq) {
         Write-Host "Устаревшая диктовка seq=$seq (последняя $($State.LastSeq)): буфер не изменён" -ForegroundColor Yellow
+        Add-HistorySafe $State @($entry)
         $null = Show-ToastSafe 'Устаревшая диктовка — буфер не изменён' $text
         return @{ Status = 200; Body = @{ ok = $true; applied = $false; reason = 'stale' } }
     }
@@ -127,6 +169,7 @@ function Invoke-Dictation([hashtable]$Dictation, [hashtable]$State) {
         return @{ Status = 503; Body = @{ ok = $false; applied = $false; error = "clipboard: $($_.Exception.Message)" } }
     }
     if ($null -ne $seq) { $State.LastSeq = $seq }
+    Add-HistorySafe $State @($entry)
     Write-Host "Received and copied: $text"
     $toast = Show-ToastSafe 'В буфере обмена:' $text
     @{ Status = 200; Body = @{ ok = $true; applied = $true; toast = $toast } }
@@ -172,7 +215,66 @@ function Invoke-Request($Request, $Response, [hashtable]$Config, [hashtable]$Sta
     Send-Json $Response $result.Status $result.Body
 }
 
+# Ответ сервиса — UTF-8 без charset в Content-Type: Invoke-RestMethod в PS 5.1 прочёл бы его
+# как ISO-8859-1, поэтому тело декодируется явно.
+function Get-Pending([string]$Url, [string]$Auth) {
+    $headers = @{}
+    if ($Auth) { $headers.Authorization = $Auth }
+    $r = Invoke-WebRequest -Uri $Url -Headers $headers -TimeoutSec 10 -UseBasicParsing
+    @(([Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) | ConvertFrom-Json).items)
+}
+
+# Диктовки, не дошедшие до буфера, пока слушатель не работал (work выключен, пользователь не
+# вошёл), — в историю. С -AutoApply (только при старте) самая свежая из них идёт и в буфер, если
+# она моложе $MaxAgeS и новее последней записанной; остальное достаёт «Вернуть диктовку».
+function Sync-Pending([string]$Url, [string]$Auth, [hashtable]$State, [switch]$AutoApply, [int]$MaxAgeS = 600) {
+    if (-not $Url) { return }
+    try { $items = @(Get-Pending $Url $Auth) }
+    catch { Write-Host "Очередь недоставленного недоступна: $($_.Exception.Message)" -ForegroundColor Yellow; return }
+    if ($items.Count -eq 0) { return }
+    $now = Get-Date
+    Add-HistorySafe $State @($items | ForEach-Object {
+        @{ id = $_.id; seq = [long]$_.seq; received = $now.AddSeconds(-[double]$_.age_s).ToString('s'); text = $_.text } })
+    $newest = $items | Sort-Object { [long]$_.seq } | Select-Object -Last 1
+    $applied = $false
+    if ($AutoApply -and [double]$newest.age_s -le $MaxAgeS -and [long]$newest.seq -gt $State.LastSeq) {
+        try {
+            Set-ClipboardText $newest.text
+            $State.LastSeq = [long]$newest.seq
+            $applied = $true
+        } catch { Write-Host "Буфер обмена недоступен: $($_.Exception.Message)" -ForegroundColor Red }
+    }
+    Write-Host "Из очереди: $($items.Count), в буфер: $applied"
+    $rest = $items.Count - [int]$applied
+    if ($applied) {
+        $title = 'В буфере — диктовка, пришедшая без вас'
+        if ($rest) { $title += " (ещё $rest — «Вернуть диктовку»)" }
+        $null = Show-ToastSafe $title $newest.text
+    } else {
+        $null = Show-ToastSafe "Не дошли до буфера: $rest" 'Взять в буфер — ярлык «Вернуть диктовку» в меню «Пуск»'
+    }
+}
+
+# «Вернуть диктовку»: выбор одной из последних диктовок приложения → в буфер.
+function Invoke-Restore([string]$Path) {
+    $rows = @(Read-History $Path | ForEach-Object { [pscustomobject]@{ 'Время' = $_.received; 'Текст' = $_.text } })
+    if ($rows.Count -eq 0) {
+        $null = Show-ToastSafe 'Вернуть диктовку' 'История диктовок пуста'
+        return
+    }
+    $pick = $rows | Out-GridView -Title 'Вернуть диктовку в буфер обмена' -OutputMode Single
+    if (-not $pick) { return }
+    Set-ClipboardText $pick.'Текст'
+    $null = Show-ToastSafe 'В буфере обмена:' $pick.'Текст'
+}
+
 if ($dotSourced) { return }
+
+$script:useBurntToast = Initialize-Toast
+if ($Restore) {
+    Invoke-Restore $historyPath
+    exit 0
+}
 
 # Тот же токен шлёт debian-сервис (CLIPBOARD_TOKEN в его .env). Пустая переменная — ошибка
 # настройки, а не «auth выключена»: приём без токена — только явным CLIPBOARD_AUTH=off.
@@ -185,10 +287,8 @@ $config = @{
     MaxBytes     = $maxBodyBytes
     TimeoutMs    = $bodyTimeoutMs
 }
-$state = @{ LastSeq = [long]0 }
+$state = @{ LastSeq = [long]0; HistoryPath = $historyPath; HistoryMax = $historyMax }
 if ($config.ExpectedAuth) { Write-Host "Auth: требуется Bearer-токен" } else { Write-Host "Auth: выключена (CLIPBOARD_AUTH=off)" }
-
-$script:useBurntToast = Initialize-Toast
 
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://+:$port/clipboard/")
@@ -200,10 +300,20 @@ Write-Host "Clipboard server started on port $port. Waiting for voice-to-clipboa
 # ловим: процесс завершается, и порт освобождается вместе с ним.
 trap { $listener.Stop(); break }
 
+# Слушатель уже принимает: свежая прямая доставка, пришедшая во время забора очереди, ляжет в
+# буфер после него, а более ранняя из очереди по seq её не перебьёт.
+Sync-Pending $pendingUrl $config.ExpectedAuth $state -AutoApply -MaxAgeS $autoApplyMaxAgeS
+
 while ($listener.IsListening) {
     $context = $null
     try {
-        $context = $listener.GetContext()
+        # Пока запросов нет — раз в $pendingEveryMs забрать недоставленное (work просыпался,
+        # слушатель перезапускался): только в историю, буфер не трогается.
+        $wait = $listener.BeginGetContext($null, $null)
+        while (-not $wait.AsyncWaitHandle.WaitOne($pendingEveryMs)) {
+            Sync-Pending $pendingUrl $config.ExpectedAuth $state
+        }
+        $context = $listener.EndGetContext($wait)
         Invoke-Request $context.Request $context.Response $config $state
     }
     catch {

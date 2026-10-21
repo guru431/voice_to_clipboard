@@ -429,10 +429,16 @@ def test_mode_selects_prompt(live, upstream):
 
 
 def test_dictionary_goes_into_prompt(live, upstream):
-    vtc.DICTIONARY_PATH.write_text("Ковальчук — фамилия\nQwen — модель", encoding="utf-8")
+    vtc.DICTIONARY_PATH.write_text("# как вести словарь\nКовальчук — фамилия\n\nQwen — модель", encoding="utf-8")
     post_audio(live)
     system = upstream.sent("llm")[0]["messages"][0]["content"]
-    assert system.startswith("промпт proof") and vtc.DICTIONARY_INTRO in system and "Ковальчук" in system
+    assert system == f"промпт proof\n\n{vtc.DICTIONARY_INTRO}\nКовальчук — фамилия\nQwen — модель"
+
+
+def test_dictionary_of_comments_only_is_no_dictionary(live, upstream):
+    vtc.DICTIONARY_PATH.write_text("# пока пусто\n", encoding="utf-8")
+    post_audio(live)
+    assert upstream.sent("llm")[0]["messages"][0]["content"] == "промпт proof"
 
 
 @pytest.mark.parametrize("to, expected", [
@@ -531,6 +537,37 @@ def test_redo_after_editor_failure_edits_again(live, upstream):
     r = live.post(f"/vtc/{did}/redo?mode=message")
     assert r.json()["text"] == "исправлено" and upstream.count("asr") == 1
     assert upstream.sent("llm")[-1]["messages"][0]["content"] == "промпт message"
+
+
+# Идея 2026-10-21: диктовки, не дошедшие до буфера (work выключен), слушатель забирает сам.
+def test_clipboard_pending_handed_once(live, upstream):
+    def offline(req):
+        raise httpx.ConnectError("All connection attempts failed")
+
+    upstream.clip = offline
+    did = post_audio(live).json()["id"]
+    post_audio(live, b"OTHER", path="/vtc?to=telegram")  # в буфер и не собиралась
+    settle(live)
+    assert vtc._history[did].delivery["clipboard"].startswith("failed: ConnectError")
+    [item] = live.get("/vtc/clipboard/pending").json()["items"]
+    assert item | {"age_s": 0} == {"id": did, "seq": vtc._history[did].seq, "age_s": 0, "text": "готовый текст"}
+    assert vtc._history[did].delivery["clipboard"] == "handed"
+    assert live.get("/vtc/clipboard/pending").json() == {"items": []}
+
+
+def test_clipboard_pending_skips_expired(live, upstream, monkeypatch):
+    upstream.clip = lambda req: httpx.Response(503)
+    post_audio(live)
+    settle(live)
+    monkeypatch.setattr(vtc, "PENDING_TTL", 0)
+    assert live.get("/vtc/clipboard/pending").json() == {"items": []}
+
+
+def test_clipboard_pending_needs_clipboard_token(live, monkeypatch):
+    monkeypatch.setattr(vtc, "WEBHOOK_TOKEN", "hook")
+    monkeypatch.setattr(vtc, "CLIPBOARD_TOKEN", "clip")
+    assert live.get("/vtc/clipboard/pending", headers={"Authorization": "Bearer hook"}).status_code == 401
+    assert live.get("/vtc/clipboard/pending", headers={"Authorization": "Bearer clip"}).status_code == 200
 
 
 def test_stats(live, upstream):

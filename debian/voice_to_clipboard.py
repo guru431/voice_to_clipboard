@@ -95,6 +95,9 @@ SHUTDOWN_GRACE = float(os.environ.get("SHUTDOWN_GRACE", "30"))
 # Карточки диктовок в памяти: срок и число.
 HISTORY_TTL = float(os.environ.get("HISTORY_TTL", str(24 * 3600)))
 HISTORY_MAX = int(os.environ.get("HISTORY_MAX", "100"))
+# Сколько слушатель на work может забрать диктовку, не дошедшую до буфера (work был выключен,
+# пользователь не вошёл): GET /vtc/clipboard/pending.
+PENDING_TTL = float(os.environ.get("PENDING_TTL", str(12 * 3600)))
 
 # Повторы доставки: паузы между тремя попытками; Retry-After длиннее предела не ждём.
 RETRY_PAUSES = (2.0, 5.0)
@@ -276,18 +279,31 @@ def _count_stage(stage: str, seconds: float) -> None:
 def load_prompt(mode: str = "proof") -> str:
     path = PROMPT_PATH if mode == "proof" else PROMPT_PATH.with_name(f"prompt-{mode}.md")
     prompt = path.read_text(encoding="utf-8").strip()
-    if DICTIONARY_PATH.is_file() and (words := DICTIONARY_PATH.read_text(encoding="utf-8").strip()):
-        prompt += f"\n\n{DICTIONARY_INTRO}\n{words}"
+    if DICTIONARY_PATH.is_file():
+        # Строки с # — пояснения для того, кто ведёт словарь; модели они не нужны.
+        words = "\n".join(line for line in DICTIONARY_PATH.read_text(encoding="utf-8").splitlines()
+                          if line.strip() and not line.lstrip().startswith("#"))
+        if words:
+            prompt += f"\n\n{DICTIONARY_INTRO}\n{words}"
     return prompt
 
 
-def check_token(authorization: Annotated[str | None, Header()] = None) -> None:
-    if not WEBHOOK_TOKEN and WEBHOOK_AUTH == "off":
+def _require_bearer(authorization: str | None, token: str, auth_flag: str) -> None:
+    if not token and auth_flag == "off":
         return
-    expected = f"Bearer {WEBHOOK_TOKEN}"
+    expected = f"Bearer {token}"
     # Сравнение за постоянное время; байты — compare_digest не принимает строки с не-ASCII.
-    if not WEBHOOK_TOKEN or not hmac.compare_digest((authorization or "").encode(), expected.encode()):
+    if not token or not hmac.compare_digest((authorization or "").encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="bad bearer token")
+
+
+def check_token(authorization: Annotated[str | None, Header()] = None) -> None:
+    _require_bearer(authorization, WEBHOOK_TOKEN, WEBHOOK_AUTH)
+
+
+def check_clipboard_token(authorization: Annotated[str | None, Header()] = None) -> None:
+    # Слушатель на work забирает недоставленное тем же токеном, которым служба стучится к нему.
+    _require_bearer(authorization, CLIPBOARD_TOKEN, CLIPBOARD_AUTH)
 
 
 def parse_options(mode: str, to: str | None) -> tuple[str, ...]:
@@ -594,6 +610,22 @@ async def stats(_auth: None = Depends(check_token)) -> dict:
               for s, v in _stats["stages"].items()}
     return {"since": _stats["since"], "dictations": _stats["dictations"], "errors": _stats["errors"],
             "stages": stages, "delivery": _stats["delivery"]}
+
+
+@app.get("/vtc/clipboard/pending")
+async def clipboard_pending(_auth: None = Depends(check_clipboard_token)) -> dict:
+    """Диктовки, не дошедшие до буфера за PENDING_TTL, по порядку приёма. Отданное
+    помечается handed и второй раз не отдаётся: класть ли его в буфер, решает слушатель."""
+    _prune()
+    now, edge = time.time_ns() // 1000, (time.time() - PENDING_TTL) * 1e6
+    items = []
+    for d in sorted(_history.values(), key=lambda d: d.seq):
+        if d.seq >= edge and d.text and d.delivery.get("clipboard", "").startswith(("failed", "cancelled")):
+            d.delivery["clipboard"] = "handed"
+            items.append({"id": d.id, "seq": d.seq, "age_s": round((now - d.seq) / 1e6), "text": d.text})
+    if items:
+        log.info("clipboard pending: слушателю отдано %s", ",".join(i["id"] for i in items))
+    return {"items": items}
 
 
 @app.post("/vtc")

@@ -9,8 +9,8 @@
 | Часть | Где работает | Что делает |
 |---|---|---|
 | `debian/` | debian voice.example.test | FastAPI-сервис: приём аудио `POST /vtc`, распознавание, LLM, рассылка; `GET /vtc/health` |
-| `Voice_to_Clipboard.ps1` | Windows clipboard.example.test | приёмник `:8123/clipboard/` → буфер обмена и toast |
-| `Voice_to_Clipboard_task.ps1` | Windows | ставит задачу `Voice_to_Clipboard` при входе пользователя |
+| `Voice_to_Clipboard.ps1` | Windows clipboard.example.test | приёмник `:8123/clipboard/` → буфер обмена и toast; забирает диктовки, не дошедшие, пока Windows был выключен; `-Restore` — выбор одной из последних обратно в буфер |
+| `Voice_to_Clipboard_task.ps1` | Windows | ставит задачу `Voice_to_Clipboard` при входе пользователя и ярлык «Вернуть диктовку» в меню «Пуск» |
 
 В `debian/`: `voice_to_clipboard.py` (сервис), `prompt.md` (промпт редактора),
 `voice-to-clipboard.service` (systemd), `voice-to-clipboard.env.example` (образец настроек),

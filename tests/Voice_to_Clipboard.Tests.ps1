@@ -52,6 +52,12 @@ public class StalledStream : Stream {
     function Get-ResponseJson($Response) {
         [Text.Encoding]::UTF8.GetString($Response.OutputStream.ToArray()) | ConvertFrom-Json
     }
+
+    # Прогрев: в холодном процессе первые запись и чтение истории идут около секунды, и это
+    # время иначе записалось бы на первый тест.
+    $warm = Join-Path $TestDrive 'warm.json'
+    Add-History $warm @(@{ id = 'w'; seq = 1; text = 'w' }) 1
+    $null = Read-History $warm
 }
 
 Describe 'Test-Bearer' {
@@ -106,7 +112,7 @@ Describe 'Get-Dictation' {
 
 Describe 'Invoke-Dictation' {
     BeforeEach {
-        $script:state = @{ LastSeq = [long]0 }
+        $script:state = @{ LastSeq = [long]0; HistoryPath = (Join-Path $TestDrive "h-$([guid]::NewGuid()).json"); HistoryMax = 20 }
         $script:copied = [Collections.ArrayList]::new()
         Mock Start-Sleep { }
     }
@@ -161,13 +167,136 @@ Describe 'Invoke-Dictation' {
         $null = Invoke-Dictation @{ Text = 'без seq'; Seq = $null } $state
         $copied.ToArray() | Should -Be @('с seq', 'без seq')
     }
+
+    It 'записанная и устаревшая — в истории, отказ буфера — нет' {
+        Mock Set-Clipboard { }
+        Mock Show-Toast { }
+        $null = Invoke-Dictation @{ Text = 'новая'; Seq = 20; Id = 'b' } $state
+        $null = Invoke-Dictation @{ Text = 'старая'; Seq = 10; Id = 'a' } $state
+        Mock Set-Clipboard { Write-Error 'busy' }
+        $null = Invoke-Dictation @{ Text = 'не записана'; Seq = 30; Id = 'c' } $state
+        @(Read-History $state.HistoryPath).text | Should -Be @('новая', 'старая')
+    }
+}
+
+Describe 'Add-History' {
+    BeforeEach { $script:path = (Join-Path $TestDrive "h-$([guid]::NewGuid()).json") }
+
+    It 'свежие сверху, без повторов по id, не больше предела' {
+        Add-History $path @(@{ id = 'a'; seq = 1; text = 'один' }, @{ id = 'b'; seq = 2; text = 'два' }) 2
+        Add-History $path @(@{ id = 'b'; seq = 2; text = 'два' }, @{ id = 'c'; seq = 3; text = 'три' }) 2
+        @(Read-History $path).text | Should -Be @('три', 'два')
+        Test-Path "$path.tmp" | Should -BeFalse
+    }
+
+    It 'одна запись остаётся списком, кириллица — в UTF-8' {
+        Add-History $path @(@{ id = 'a'; seq = 1; text = 'ёлка' }) 20
+        $items = @(Read-History $path)
+        $items.Count | Should -Be 1
+        $items[0].text | Should -Be 'ёлка'
+    }
+
+    It 'битый файл — пустая история, а не ошибка' {
+        Set-Content -LiteralPath $path -Value '{не json'
+        @(Read-History $path).Count | Should -Be 0
+    }
+}
+
+# Идея 2026-10-21: диктовки, не дошедшие до буфера, пока work был выключен.
+Describe 'Sync-Pending' {
+    BeforeEach {
+        $script:state = @{ LastSeq = [long]0; HistoryPath = (Join-Path $TestDrive "h-$([guid]::NewGuid()).json"); HistoryMax = 20 }
+        $script:copied = [Collections.ArrayList]::new()
+        Mock Set-Clipboard { [void]$script:copied.Add($Value) }
+        Mock Show-Toast { }
+        Mock Start-Sleep { }
+        $script:pending = @(
+            [pscustomobject]@{ id = 'a'; seq = 100; age_s = 3000; text = 'давняя' }
+            [pscustomobject]@{ id = 'b'; seq = 200; age_s = 60; text = 'свежая' }
+        )
+        Mock Get-Pending { $script:pending }
+    }
+
+    It 'при старте свежая — в буфер, все — в историю' {
+        Sync-Pending 'u' 'Bearer x' $state -AutoApply -MaxAgeS 600
+        $copied.ToArray() | Should -Be @('свежая')
+        $state.LastSeq | Should -Be 200
+        @(Read-History $state.HistoryPath).text | Should -Be @('свежая', 'давняя')
+        Should -Invoke Get-Pending -Times 1 -Exactly -ParameterFilter { $Auth -eq 'Bearer x' }
+    }
+
+    It 'не применяет: <name>' -TestCases @(
+        @{ name = 'без -AutoApply (периодический забор)'; auto = $false; maxAge = 600; last = 0 }
+        @{ name = 'самая свежая старше предела'; auto = $true; maxAge = 30; last = 0 }
+        @{ name = 'в буфере уже более поздняя'; auto = $true; maxAge = 600; last = 500 }
+    ) {
+        $state.LastSeq = [long]$last
+        Sync-Pending 'u' $null $state -AutoApply:$auto -MaxAgeS $maxAge
+        $copied.Count | Should -Be 0
+        @(Read-History $state.HistoryPath).Count | Should -Be 2
+        Should -Invoke Show-Toast -Times 1 -Exactly -ParameterFilter { $Title -like 'Не дошли до буфера: 2' }
+    }
+
+    It 'очередь пуста или недоступна — ничего' {
+        $script:pending = @()
+        Sync-Pending 'u' $null $state -AutoApply
+        Mock Get-Pending { throw 'connection refused' }
+        Sync-Pending 'u' $null $state -AutoApply
+        $copied.Count | Should -Be 0
+        Should -Invoke Show-Toast -Times 0
+        Test-Path $state.HistoryPath | Should -BeFalse
+    }
+}
+
+Describe 'Get-Pending' {
+    It 'декодирует ответ как UTF-8 и передаёт токен' {
+        Mock Invoke-WebRequest {
+            $bytes = [Text.Encoding]::UTF8.GetBytes('{"items":[{"id":"a","seq":1,"age_s":5,"text":"привет"}]}')
+            [pscustomobject]@{ RawContentStream = (New-Object IO.MemoryStream (, $bytes)) }
+        }
+        $items = @(Get-Pending 'http://x/pending' 'Bearer t')
+        $items.Count | Should -Be 1
+        $items[0].text | Should -Be 'привет'
+        Should -Invoke Invoke-WebRequest -ParameterFilter { $Headers.Authorization -eq 'Bearer t' }
+    }
+}
+
+Describe 'Invoke-Restore' {
+    BeforeEach {
+        $script:path = (Join-Path $TestDrive "h-$([guid]::NewGuid()).json")
+        Mock Set-Clipboard { }
+        Mock Show-Toast { }
+    }
+
+    It 'выбранная диктовка — в буфер' {
+        Add-History $path @(@{ id = 'a'; seq = 1; text = 'первая'; received = '2026-10-21T10:00:00' },
+                            @{ id = 'b'; seq = 2; text = 'вторая'; received = '2026-10-21T10:05:00' }) 20
+        # Мок получает строки по одной в -InputObject, как настоящий Out-GridView из конвейера.
+        Mock Out-GridView { if ($InputObject.'Текст' -eq 'первая') { $InputObject } }
+        Invoke-Restore $path
+        Should -Invoke Set-Clipboard -Times 1 -Exactly -ParameterFilter { $Value -eq 'первая' }
+    }
+
+    It 'окно закрыто без выбора — буфер не трогается' {
+        Add-History $path @(@{ id = 'a'; seq = 1; text = 'первая' }) 20
+        Mock Out-GridView { }
+        Invoke-Restore $path
+        Should -Invoke Set-Clipboard -Times 0
+    }
+
+    It 'истории нет — только уведомление' {
+        Mock Out-GridView { }
+        Invoke-Restore $path
+        Should -Invoke Out-GridView -Times 0
+        Should -Invoke Show-Toast -Times 1 -Exactly
+    }
 }
 
 Describe 'Invoke-Request' {
     BeforeEach {
         Mock Set-Clipboard { }
         Mock Show-Toast { }
-        $script:state = @{ LastSeq = [long]0 }
+        $script:state = @{ LastSeq = [long]0; HistoryPath = (Join-Path $TestDrive "h-$([guid]::NewGuid()).json"); HistoryMax = 20 }
         $script:config = @{ ExpectedAuth = 'Bearer AbCd'; MaxBytes = 1KB; TimeoutMs = 300 }
         $script:resp = New-FakeResponse
     }

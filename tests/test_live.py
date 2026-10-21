@@ -31,17 +31,23 @@ ASR_RECALL = 0.85
 def words(text):
     return re.findall(r"\w+", text.lower().replace("ё", "е"))
 
-# (режим, сырая транскрипция, что должно остаться в итоге — регулярные выражения)
+# Ответ редактора-собеседника вместо правки — такие попадали в журнал до 2026-10-21.
+CHATTER = r"пришлите|отправьте|предоставьте|транскри|слышу|не содержит"
+
+# (режим, сырая транскрипция, что должно остаться в итоге, чего быть не должно — регулярные выражения)
 EDITOR_CASES = [
     ("proof", "встреча перенесена на семнадцатое марта в пятнадцать тридцать бюджет три с половиной "
-              "миллиона рублей", [r"17", r"15[:.]30", r"3[,.]5|три с половиной"]),
+              "миллиона рублей", [r"17", r"15[:.]30", r"3[,.]5|три с половиной"], []),
     ("proof", "я не согласен с этим договором и не буду его подписывать пока юрист не проверит",
-     [r"не согласен", r"не буду", r"не проверит"]),
+     [r"не согласен", r"не буду", r"не проверит"], []),
     ("proof", "позвони ковальчуку игорю петровичу и скажи что ооо ромашка оплатило счёт номер сорок два",
-     [r"Ковальчук", r"Ромашка", r"42|сорок два"]),
-    ("verbatim", "ну это самое короче я думаю что ну это нормально", [r"это самое", r"короче"]),
-    ("message", "напиши ане что отчёт будет в пятницу а не в четверг", [r"пятниц", r"не в четверг"]),
-    ("code", "пип инсталл реквестс", [r"pip install requests"]),
+     [r"Ковальчук", r"Ромашка", r"42|сорок два"], []),
+    ("proof", "проверка связи как меня слышно", [r"как меня слышно"], [CHATTER.replace("|слышу", "")]),
+    ("proof", "спасибо за просмотр", [r"спасибо за просмотр"], [CHATTER]),
+    ("proof", "э", [], [CHATTER]),
+    ("verbatim", "ну это самое короче я думаю что ну это нормально", [r"это самое", r"короче"], []),
+    ("message", "напиши ане что отчёт будет в пятницу а не в четверг", [r"пятниц", r"не в четверг"], []),
+    ("code", "пип инсталл реквестс", [r"pip install requests"], []),
 ]
 
 
@@ -57,8 +63,9 @@ def gateway(monkeypatch):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("mode, raw, facts", EDITOR_CASES, ids=[f"{c[0]}-{i}" for i, c in enumerate(EDITOR_CASES)])
-def test_editor_keeps_facts(gateway, mode, raw, facts):
+@pytest.mark.parametrize("mode, raw, facts, forbidden", EDITOR_CASES,
+                         ids=[f"{c[0]}-{i}" for i, c in enumerate(EDITOR_CASES)])
+def test_editor_keeps_facts(gateway, mode, raw, facts, forbidden):
     async def run():
         async with httpx.AsyncClient() as client:
             return await vtc.edit_text(raw, vtc.load_prompt(mode), client)
@@ -68,6 +75,8 @@ def test_editor_keeps_facts(gateway, mode, raw, facts):
     print(f"\n[{mode}] {time.monotonic() - started:.1f} с: {text}")
     for fact in facts:
         assert re.search(fact, text, re.IGNORECASE), f"нет «{fact}» в «{text}»"
+    for bad in forbidden:
+        assert not re.search(bad, text, re.IGNORECASE), f"«{bad}» в «{text}»"
 
 
 def _samples():
