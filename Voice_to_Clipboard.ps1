@@ -224,17 +224,35 @@ function Get-Pending([string]$Url, [string]$Auth) {
     @(([Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) | ConvertFrom-Json).items)
 }
 
+# Подтверждение сервису: записанное в историю он больше не отдаёт.
+function Confirm-Pending([string]$Url, [string]$Auth, [string[]]$Ids) {
+    $headers = @{}
+    if ($Auth) { $headers.Authorization = $Auth }
+    $null = Invoke-WebRequest -Uri "${Url}?ids=$($Ids -join ',')" -Method Delete -Headers $headers -TimeoutSec 10 -UseBasicParsing
+}
+
 # Диктовки, не дошедшие до буфера, пока слушатель не работал (work выключен, пользователь не
 # вошёл), — в историю. С -AutoApply (только при старте) самая свежая из них идёт и в буфер, если
 # она моложе $MaxAgeS и новее последней записанной; остальное достаёт «Вернуть диктовку».
+# Записанное в историю подтверждается сервису; без подтверждения он отдаст его снова.
 function Sync-Pending([string]$Url, [string]$Auth, [hashtable]$State, [switch]$AutoApply, [int]$MaxAgeS = 600) {
     if (-not $Url) { return }
-    try { $items = @(Get-Pending $Url $Auth) }
+    try { $all = @(Get-Pending $Url $Auth) }
     catch { Write-Host "Очередь недоставленного недоступна: $($_.Exception.Message)" -ForegroundColor Yellow; return }
-    if ($items.Count -eq 0) { return }
+    if ($all.Count -eq 0) { return }
+    # Уже записанные в историю (прежнее подтверждение не дошло, или диктовка дошла напрямую, а
+    # потерялся ответ слушателя) только подтверждаются — без буфера и уведомления.
+    $known = @(Read-History $State.HistoryPath | ForEach-Object { [string]$_.id })
+    $items = @($all | Where-Object { $known -notcontains [string]$_.id })
     $now = Get-Date
-    Add-HistorySafe $State @($items | ForEach-Object {
-        @{ id = $_.id; seq = [long]$_.seq; received = $now.AddSeconds(-[double]$_.age_s).ToString('s'); text = $_.text } })
+    try {
+        if ($items.Count -gt 0) {
+            Add-History $State.HistoryPath @($items | ForEach-Object {
+                @{ id = $_.id; seq = [long]$_.seq; received = $now.AddSeconds(-[double]$_.age_s).ToString('s'); text = $_.text } }) $State.HistoryMax
+        }
+        Confirm-Pending $Url $Auth @($all | ForEach-Object { [string]$_.id })
+    } catch { Write-Host "Очередь не подтверждена, сервис отдаст её снова: $($_.Exception.Message)" -ForegroundColor Yellow }
+    if ($items.Count -eq 0) { return }
     $newest = $items | Sort-Object { [long]$_.seq } | Select-Object -Last 1
     $applied = $false
     if ($AutoApply -and [double]$newest.age_s -le $MaxAgeS -and [long]$newest.seq -gt $State.LastSeq) {

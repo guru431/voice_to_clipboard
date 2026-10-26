@@ -540,18 +540,25 @@ def test_redo_after_editor_failure_edits_again(live, upstream):
 
 
 # Идея 2026-10-21: диктовки, не дошедшие до буфера (work выключен), слушатель забирает сам.
-def test_clipboard_pending_handed_once(live, upstream):
+# Находка 2026-10-24: отданное помечалось handed сразу, и потерянный ответ терял диктовку.
+def test_clipboard_pending_until_ack(live, upstream):
     def offline(req):
         raise httpx.ConnectError("All connection attempts failed")
 
     upstream.clip = offline
     did = post_audio(live).json()["id"]
-    post_audio(live, b"OTHER", path="/vtc?to=telegram")  # в буфер и не собиралась
+    settle(live)
+    upstream.clip = lambda req: httpx.Response(200, json={"ok": True, "applied": True})
+    ok = post_audio(live, b"OTHER").json()["id"]
     settle(live)
     assert vtc._history[did].delivery["clipboard"].startswith("failed: ConnectError")
     [item] = live.get("/vtc/clipboard/pending").json()["items"]
     assert item | {"age_s": 0} == {"id": did, "seq": vtc._history[did].seq, "age_s": 0, "text": "готовый текст"}
+    assert live.get("/vtc/clipboard/pending").json()["items"] == [item]
+    r = live.delete(f"/vtc/clipboard/pending?ids={did},{ok},nope")
+    assert r.json() == {"acked": [did]}
     assert vtc._history[did].delivery["clipboard"] == "handed"
+    assert vtc._history[ok].delivery["clipboard"] == "ok"
     assert live.get("/vtc/clipboard/pending").json() == {"items": []}
 
 
@@ -566,8 +573,10 @@ def test_clipboard_pending_skips_expired(live, upstream, monkeypatch):
 def test_clipboard_pending_needs_clipboard_token(live, monkeypatch):
     monkeypatch.setattr(vtc, "WEBHOOK_TOKEN", "hook")
     monkeypatch.setattr(vtc, "CLIPBOARD_TOKEN", "clip")
-    assert live.get("/vtc/clipboard/pending", headers={"Authorization": "Bearer hook"}).status_code == 401
-    assert live.get("/vtc/clipboard/pending", headers={"Authorization": "Bearer clip"}).status_code == 200
+    for method in ("GET", "DELETE"):
+        url = "/vtc/clipboard/pending?ids=x"
+        assert live.request(method, url, headers={"Authorization": "Bearer hook"}).status_code == 401
+        assert live.request(method, url, headers={"Authorization": "Bearer clip"}).status_code == 200
 
 
 def test_stats(live, upstream):

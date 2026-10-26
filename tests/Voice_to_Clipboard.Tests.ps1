@@ -215,14 +215,32 @@ Describe 'Sync-Pending' {
             [pscustomobject]@{ id = 'b'; seq = 200; age_s = 60; text = 'свежая' }
         )
         Mock Get-Pending { $script:pending }
+        Mock Confirm-Pending { }
     }
 
-    It 'при старте свежая — в буфер, все — в историю' {
+    It 'при старте свежая — в буфер, все — в историю и подтверждены' {
         Sync-Pending 'u' 'Bearer x' $state -AutoApply -MaxAgeS 600
         $copied.ToArray() | Should -Be @('свежая')
         $state.LastSeq | Should -Be 200
         @(Read-History $state.HistoryPath).text | Should -Be @('свежая', 'давняя')
         Should -Invoke Get-Pending -Times 1 -Exactly -ParameterFilter { $Auth -eq 'Bearer x' }
+        Should -Invoke Confirm-Pending -Times 1 -Exactly -ParameterFilter { ($Ids -join ',') -eq 'a,b' -and $Auth -eq 'Bearer x' }
+    }
+
+    # Находка 2026-10-24: сервис помечал отданное сразу, и потерянный ответ терял диктовку.
+    # Теперь он отдаёт её до подтверждения, а повтор уже записанного не трогает буфер.
+    It 'уже записанные в историю — только подтверждаются' {
+        Add-History $state.HistoryPath @(@{ id = 'a'; seq = 100; text = 'давняя' }, @{ id = 'b'; seq = 200; text = 'свежая' }) 20
+        Sync-Pending 'u' $null $state -AutoApply -MaxAgeS 600
+        $copied.Count | Should -Be 0
+        Should -Invoke Show-Toast -Times 0
+        Should -Invoke Confirm-Pending -Times 1 -Exactly -ParameterFilter { ($Ids -join ',') -eq 'a,b' }
+    }
+
+    It 'история не записана — не подтверждаются' {
+        Mock Add-History { throw 'disk full' }
+        Sync-Pending 'u' $null $state
+        Should -Invoke Confirm-Pending -Times 0
     }
 
     It 'не применяет: <name>' -TestCases @(
@@ -244,7 +262,17 @@ Describe 'Sync-Pending' {
         Sync-Pending 'u' $null $state -AutoApply
         $copied.Count | Should -Be 0
         Should -Invoke Show-Toast -Times 0
+        Should -Invoke Confirm-Pending -Times 0
         Test-Path $state.HistoryPath | Should -BeFalse
+    }
+}
+
+Describe 'Confirm-Pending' {
+    It 'DELETE с id через запятую и токеном' {
+        Mock Invoke-WebRequest { }
+        Confirm-Pending 'http://x/pending' 'Bearer t' @('a', 'b')
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+            "$Uri" -eq 'http://x/pending?ids=a,b' -and $Method -eq 'Delete' -and $Headers.Authorization -eq 'Bearer t' }
     }
 }
 

@@ -612,20 +612,37 @@ async def stats(_auth: None = Depends(check_token)) -> dict:
             "stages": stages, "delivery": _stats["delivery"]}
 
 
+def _undelivered(d: Dictation) -> bool:
+    return d.delivery.get("clipboard", "").startswith(("failed", "cancelled"))
+
+
 @app.get("/vtc/clipboard/pending")
 async def clipboard_pending(_auth: None = Depends(check_clipboard_token)) -> dict:
-    """Диктовки, не дошедшие до буфера за PENDING_TTL, по порядку приёма. Отданное
-    помечается handed и второй раз не отдаётся: класть ли его в буфер, решает слушатель."""
+    """Диктовки, не дошедшие до буфера за PENDING_TTL, по порядку приёма. Отдаются, пока
+    слушатель не подтвердит их: ответ может не дойти, слушатель — упасть до записи в историю.
+    Класть ли их в буфер, решает слушатель."""
     _prune()
     now, edge = time.time_ns() // 1000, (time.time() - PENDING_TTL) * 1e6
-    items = []
-    for d in sorted(_history.values(), key=lambda d: d.seq):
-        if d.seq >= edge and d.text and d.delivery.get("clipboard", "").startswith(("failed", "cancelled")):
-            d.delivery["clipboard"] = "handed"
-            items.append({"id": d.id, "seq": d.seq, "age_s": round((now - d.seq) / 1e6), "text": d.text})
+    items = [{"id": d.id, "seq": d.seq, "age_s": round((now - d.seq) / 1e6), "text": d.text}
+             for d in sorted(_history.values(), key=lambda d: d.seq)
+             if d.seq >= edge and d.text and _undelivered(d)]
     if items:
         log.info("clipboard pending: слушателю отдано %s", ",".join(i["id"] for i in items))
     return {"items": items}
+
+
+@app.delete("/vtc/clipboard/pending")
+async def clipboard_ack(ids: str, _auth: None = Depends(check_clipboard_token)) -> dict:
+    """Подтверждение слушателя: эти диктовки (id через запятую) он записал в историю, и больше
+    они не отдаются."""
+    acked = []
+    for did in ids.split(","):
+        if (d := _history.get(did)) and _undelivered(d):
+            d.delivery["clipboard"] = "handed"
+            acked.append(did)
+    if acked:
+        log.info("clipboard pending: слушатель взял %s", ",".join(acked))
+    return {"acked": acked}
 
 
 @app.post("/vtc")
@@ -640,6 +657,7 @@ async def process(
     started = time.monotonic()
     audio, mime = await read_audio(request)
     digest = hashlib.sha256(audio).hexdigest()
+    # От поиска повтора до _new — ни одного await: параллельный повтор найдёт уже эту карточку.
     if prev := _find_retry(idempotency_key, digest, mode, targets):
         if prev.audio_sha256 != digest:
             raise HTTPException(409, "Idempotency-Key уже использован для другого аудио")
