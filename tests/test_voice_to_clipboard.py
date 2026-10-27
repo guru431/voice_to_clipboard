@@ -299,6 +299,28 @@ def test_journal_failure_does_not_block_other_targets(live, upstream, monkeypatc
     assert d.delivery["telegram"] == d.delivery["clipboard"] == "ok"
 
 
+# Находка 2026-10-26: chown на ФС без смены владельца (EOPNOTSUPP) после успешной записи
+# помечал журнал failed.
+def test_journal_chown_unsupported_is_not_failure(monkeypatch):
+    def unsupported(*_args):
+        raise OSError(95, "Operation not supported")
+
+    monkeypatch.setattr(vtc.os, "chown", unsupported, raising=False)
+    vtc.append_note("текст", vtc.datetime(2026, 10, 26, 9, 0))
+    assert vtc.NOTES_FILE.read_text(encoding="utf-8") == "2026.10.26 09:00:00\nтекст\n\n"
+
+
+# Находка 2026-10-26: нечитаемый промпт вылетал из handle мимо StageError — клиент получал
+# 500 фреймворка без тела карточки.
+def test_missing_prompt_is_stage_error(live, upstream):
+    vtc.PROMPT_PATH.unlink()
+    r = post_audio(live)
+    assert r.status_code == 500
+    assert r.json() | {"id": None} == {"ok": False, "id": None, "stage": "prompt",
+                                       "error": "промпт не прочитан", "raw": "сырой текст"}
+    assert upstream.count("llm") == 0
+
+
 # Находка 2026-10-21: lifespan закрывал общий клиент, не дождавшись доставок.
 def test_shutdown_waits_for_deliveries(monkeypatch, upstream):
     async def slow_clip(req):
@@ -537,6 +559,14 @@ def test_redo_after_editor_failure_edits_again(live, upstream):
     r = live.post(f"/vtc/{did}/redo?mode=message")
     assert r.json()["text"] == "исправлено" and upstream.count("asr") == 1
     assert upstream.sent("llm")[-1]["messages"][0]["content"] == "промпт message"
+
+
+# Находка 2026-10-26: без `to` режим повтора не проверялся и доходил до чтения prompt-<mode>.md.
+def test_redo_rejects_unknown_mode(live, upstream):
+    did = post_audio(live).json()["id"]
+    r = live.post(f"/vtc/{did}/redo?mode=poem")
+    assert r.status_code == 400
+    assert upstream.count("llm") == 1
 
 
 # Идея 2026-10-21: диктовки, не дошедшие до буфера (work выключен), слушатель забирает сам.

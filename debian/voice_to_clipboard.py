@@ -306,13 +306,13 @@ def check_clipboard_token(authorization: Annotated[str | None, Header()] = None)
     _require_bearer(authorization, CLIPBOARD_TOKEN, CLIPBOARD_AUTH)
 
 
-def parse_options(mode: str, to: str | None) -> tuple[str, ...]:
-    """Режим и назначения из запроса. `to` не задан — все назначения; `to=` — ни одного,
-    текст только в ответе."""
+def parse_options(mode: str, to: str | None, default: tuple[str, ...] = TARGETS) -> tuple[str, ...]:
+    """Режим и назначения из запроса. `to` не задан — default (все назначения); `to=` — ни
+    одного, текст только в ответе."""
     if mode not in MODES:
         raise HTTPException(400, f"mode: одно из {', '.join(MODES)}")
     if to is None:
-        return TARGETS
+        return default
     asked = {t.strip() for t in to.split(",") if t.strip()}
     if unknown := asked - set(TARGETS):
         raise HTTPException(400, f"to: неизвестные назначения {sorted(unknown)}; есть {', '.join(TARGETS)}")
@@ -433,7 +433,7 @@ def append_note(text: str, received: datetime) -> None:
         f.write(block)
     try:
         os.chown(NOTES_FILE, NOTES_OWNER_UID, NOTES_OWNER_GID)
-    except PermissionError:
+    except OSError:  # владелец — удобство NextCloud; текст уже записан
         pass
 
 
@@ -562,7 +562,10 @@ async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = 
         if not d.raw:
             # Тишина или шум: редактору нечего править, назначения не трогаем.
             raise StageError("asr", 422, "речь не распознана")
-        prompt = await asyncio.to_thread(load_prompt, d.mode)
+        try:
+            prompt = await asyncio.to_thread(load_prompt, d.mode)
+        except (OSError, UnicodeError) as e:  # промпт или словарь не раскатан или испорчен
+            raise StageError("prompt", 500, "промпт не прочитан") from e
         d.text = await run_stage(d, "llm", edit_text(d.raw, prompt, client))
         log.info("%s llm: %d chars за %.1f с", d.id, len(d.text), d.timings["llm"])
         _fire(deliver(d, d.text, client), name=f"deliver {d.id}")
@@ -702,7 +705,7 @@ async def redo(
     if not src.raw:
         raise HTTPException(409, "у диктовки нет распознанного текста")
     mode = mode or src.mode
-    targets = parse_options(mode, to) if to is not None else src.targets
+    targets = parse_options(mode, to, src.targets)
     d = _new(mode, targets, source=src.id, raw=src.raw)
     log.info("%s redo %s mode=%s to=%s edit=%s", d.id, src.id, mode, ",".join(targets) or "-", edit)
     client = request.app.state.http
