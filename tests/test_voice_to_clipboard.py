@@ -500,6 +500,29 @@ def test_same_audio_without_key_is_a_retry(live, upstream):
     assert upstream.count("asr") == 2
 
 
+@pytest.mark.parametrize("key_first", [False, True])
+def test_retry_with_key_added_or_removed(live, upstream, key_first):
+    keyed = {"Idempotency-Key": "k1"}
+    first = post_audio(live, headers=keyed if key_first else None)
+    again = post_audio(live, headers=None if key_first else keyed)
+    assert again.status_code == 200 and again.json() == first.json()
+    # Ключ, добавленный при повторе, теперь тоже связан с исходной записью.
+    assert post_audio(live, b"OTHER", headers=keyed).status_code == 409
+    settle(live)
+    assert upstream.count("asr") == upstream.count("llm") == 1
+    assert upstream.count("tg") == upstream.count("clip") == 1
+
+
+def test_distinct_keys_allow_same_audio_and_key_conflict_has_priority(live, upstream):
+    first = post_audio(live, headers={"Idempotency-Key": "k1"})
+    second = post_audio(live, headers={"Idempotency-Key": "k2"})
+    assert first.json()["id"] != second.json()["id"]
+    post_audio(live, b"OTHER")
+    # Совпадение по аудио с более новой бесключевой записью не скрывает конфликт ключа.
+    assert post_audio(live, b"OTHER", headers={"Idempotency-Key": "k1"}).status_code == 409
+    assert upstream.count("asr") == 3
+
+
 def test_failed_attempt_is_processed_again(live, upstream):
     upstream.asr = lambda req: httpx.Response(500)
     assert post_audio(live).status_code == 502
@@ -550,6 +573,91 @@ def test_redo_delivers_without_new_audio(live, upstream):
     assert upstream.count("asr") == upstream.count("llm") == 1
     assert [m["message"] for m in upstream.sent("clip")] == ["готовый текст"] * 2
     assert upstream.count("tg") == 1
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_redo_reuses_active_delivery_but_allows_later_repeat(live, upstream, edit):
+    did = post_audio(live, path="/vtc?to=").json()["id"]
+    settle(live)
+    release = live.portal.call(asyncio.Event)
+    started = threading.Event()
+
+    async def clipboard(req):
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={"ok": True})
+
+    upstream.clip = clipboard
+    path = f"/vtc/{did}/redo?to=clipboard&edit={int(edit)}"
+    try:
+        first = live.post(path)
+        assert started.wait(0.5)
+        again = live.post(path)
+        assert first.status_code == again.status_code == 200
+        assert again.json() == first.json()
+        assert upstream.count("clip") == 1
+    finally:
+        live.portal.call(release.set)
+    settle(live)
+    later = live.post(path)
+    assert later.json()["id"] != first.json()["id"]
+    settle(live)
+    assert upstream.count("asr") == 1
+    assert upstream.count("llm") == 1 + 2 * edit
+    assert upstream.count("clip") == 2
+
+
+def test_redo_during_editing_waits_for_same_result(live, upstream):
+    did = post_audio(live, path="/vtc?to=").json()["id"]
+    settle(live)
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def editor(req):
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json=llm_reply("новый текст"))
+
+        upstream.llm = editor
+        request = Request({"type": "http", "app": vtc.app})
+        first = asyncio.create_task(vtc.redo(did, request, edit=True))
+        second = None
+        try:
+            await started.wait()
+            second = asyncio.create_task(vtc.redo(did, request, edit=True))
+            await asyncio.sleep(0)  # второй вызов доходит до ожидания результата первого
+            assert not first.done() and not second.done()
+            assert len(vtc._history) == 2
+        finally:
+            release.set()
+            responses = await asyncio.gather(first, *([second] if second is not None else []))
+        assert responses[0].body == responses[1].body
+
+    live.portal.call(run)
+    assert upstream.count("asr") == 1 and upstream.count("llm") == 2
+
+
+@pytest.mark.parametrize("options", ["edit=1&to=clipboard", "mode=message&to=clipboard",
+                                     "to=clipboard,telegram"])
+def test_redo_with_different_options_is_a_new_operation(live, upstream, options):
+    did = post_audio(live, path="/vtc?to=").json()["id"]
+    settle(live)
+    release = live.portal.call(asyncio.Event)
+
+    async def clipboard(req):
+        await release.wait()
+        return httpx.Response(200, json={"ok": True})
+
+    upstream.clip = clipboard
+    try:
+        first = live.post(f"/vtc/{did}/redo?to=clipboard")
+        other = live.post(f"/vtc/{did}/redo?{options}")
+        assert other.status_code == 200 and other.json()["id"] != first.json()["id"]
+    finally:
+        live.portal.call(release.set)
+    settle(live)
+    assert upstream.count("clip") == 2
 
 
 def test_redo_after_editor_failure_edits_again(live, upstream):

@@ -140,12 +140,14 @@ class Dictation:
     audio_sha256: str = ""
     key: str | None = None  # Idempotency-Key клиента
     source: str | None = None  # карточка, повторённая через /redo
+    redo_edit: bool = False  # повтор с редактурой — отдельная операция от простой пересылки
     raw: str | None = None
     text: str | None = None
     error: dict | None = None
     timings: dict[str, float] = field(default_factory=dict)
     delivery: dict[str, str] = field(default_factory=dict)
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    delivery_done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     def card(self) -> dict:
         return {
@@ -254,17 +256,17 @@ def _prune() -> None:
 
 
 def _find_retry(key: str | None, digest: str, mode: str, targets: tuple[str, ...]) -> Dictation | None:
-    """Повтор той же отправки: тот же Idempotency-Key либо, без ключа, те же байты аудио с
-    теми же режимом и назначениями (две записи голоса байт в байт не совпадают). Неудачную
-    обработку повтор запускает заново."""
+    """Сначала тот же ключ; иначе — те же аудио/режим/назначения, если хотя бы одна
+    попытка без ключа. Разные явные ключи означают разные записи. Неудачную обработку
+    повтор запускает заново."""
     _prune()
-    for d in reversed(_history.values()):
-        if d.error or d.source:
-            continue
-        if key is not None:
+    candidates = [d for d in reversed(_history.values()) if not d.error and not d.source]
+    if key is not None:
+        for d in candidates:
             if d.key == key:
                 return d
-        elif d.audio_sha256 == digest and (d.mode, d.targets) == (mode, targets):
+    for d in candidates:
+        if (key is None or d.key is None) and d.audio_sha256 == digest and (d.mode, d.targets) == (mode, targets):
             return d
     return None
 
@@ -547,6 +549,7 @@ async def deliver(d: Dictation, text: str, client: httpx.AsyncClient,
     try:
         await asyncio.gather(*(run(t) for t in TARGETS if t in targets))
     finally:
+        d.delivery_done.set()
         for target in TARGETS:
             _stats["delivery"][target][d.delivery[target].split(":")[0]] += 1
         log.info("%s delivery %s", d.id, " ".join(f"{t}={d.delivery[t]}" for t in TARGETS))
@@ -664,6 +667,8 @@ async def process(
     if prev := _find_retry(idempotency_key, digest, mode, targets):
         if prev.audio_sha256 != digest:
             raise HTTPException(409, "Idempotency-Key уже использован для другого аудио")
+        if prev.key is None:
+            prev.key = idempotency_key
         log.info("%s повтор отправки — ответ прежней обработки", prev.id)
         await prev.done.wait()
         return _reply(prev)
@@ -706,10 +711,18 @@ async def redo(
         raise HTTPException(409, "у диктовки нет распознанного текста")
     mode = mode or src.mode
     targets = parse_options(mode, to, src.targets)
-    d = _new(mode, targets, source=src.id, raw=src.raw)
+    needs_edit = edit or mode != src.mode or not src.text
+    # Без await до _new: повтор видит эту же операцию и во время редактуры, и до конца
+    # доставки. После доставки пользователь может намеренно переслать текст снова.
+    for prev in reversed(_history.values()):
+        if (prev.source == src.id and (prev.mode, prev.targets, prev.redo_edit) == (mode, targets, needs_edit)
+                and not prev.error and not prev.delivery_done.is_set()):
+            await prev.done.wait()
+            return _reply(prev)
+    d = _new(mode, targets, source=src.id, raw=src.raw, redo_edit=needs_edit)
     log.info("%s redo %s mode=%s to=%s edit=%s", d.id, src.id, mode, ",".join(targets) or "-", edit)
     client = request.app.state.http
-    if edit or mode != src.mode or not src.text:
+    if needs_edit:
         await handle(d, client)
     else:
         d.text = src.text

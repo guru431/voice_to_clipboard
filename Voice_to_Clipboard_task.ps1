@@ -19,13 +19,13 @@ param([string]$User = "$env:userdomain\$env:username")
 $t_dir	= '\'
 $t_name	= 'Voice_to_Clipboard'
 $t_exe	= 'powershell'
-$t_arg	= '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -f "%UserProfile%\Voice_to_Clipboard.ps1"'
 $t_user	= $User
 
 # Профиль — по SID: установщик может работать от другой учётки (по SSH).
 $sid = (New-Object Security.Principal.NTAccount($t_user)).Translate([Security.Principal.SecurityIdentifier]).Value
 $profileDir = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
 $listener = Join-Path $profileDir 'Voice_to_Clipboard.ps1'
+$t_arg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$listener`""
 $source = Join-Path $PSScriptRoot 'Voice_to_Clipboard.ps1'
 if ($source -ne $listener) { Copy-Item -LiteralPath $source -Destination $listener -ErrorAction Stop }
 
