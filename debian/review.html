@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Проверить диктовку</title>
+  <link rel="stylesheet" href="/vtc/review.css">
+  <script src="/vtc/review.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>Проверить и исправить</h1>
+  <form id="open">
+    <label>Токен доступа <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+    <label>Номер диктовки <input id="did" required pattern="[a-f0-9]{12}" autocomplete="off" spellcheck="false"></label>
+    <button>Открыть</button>
+  </form>
+  <p>Для предварительной проверки отправляйте аудио с <code>to=</code>. Текст не уйдёт в назначения до вашего выбора.</p>
+  <section id="editor" hidden>
+    <div class="texts">
+      <label>Распознанный текст<textarea id="raw" rows="16" maxlength="1048576"></textarea></label>
+      <label>Готовый текст<textarea id="text" rows="16" maxlength="1048576"></textarea></label>
+    </div>
+    <button id="rewrite" type="button">Исправить распознавание и обработать</button>
+    <button id="save" type="button">Сохранить готовый текст</button>
+    <fieldset>
+      <legend>Куда отправить проверенный текст</legend>
+      <label><input type="checkbox" name="target" value="clipboard" checked> Буфер обмена</label>
+      <label><input type="checkbox" name="target" value="telegram"> Telegram</label>
+      <label><input type="checkbox" name="target" value="journal"> Журнал</label>
+    </fieldset>
+    <button id="send" type="button">Отправить готовый текст</button>
+    <button id="resend" type="button">Дослать недоставленное</button>
+    <button id="refresh" type="button">Обновить статус</button>
+    <pre id="delivery" aria-label="Статус доставки"></pre>
+  </section>
+  <p id="status" role="status" aria-live="polite"></p>
+</main>
+</body>
+</html>

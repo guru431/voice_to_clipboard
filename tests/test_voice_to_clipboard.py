@@ -21,6 +21,7 @@ import voice_to_clipboard as vtc
 
 @pytest.fixture(autouse=True)
 def config(monkeypatch, tmp_path):
+    monkeypatch.setattr(vtc, "STATE_PATH", tmp_path / "state.sqlite3", raising=False)
     for mode in vtc.MODES:
         name = "prompt.md" if mode == "proof" else f"prompt-{mode}.md"
         (tmp_path / name).write_text(f"промпт {mode}", encoding="utf-8")
@@ -415,7 +416,7 @@ def test_telegram_splits_long_text(live, upstream):
 def test_split_counts_utf16_units():
     # Эмодзи за пределами BMP — две единицы: в 10 единиц влезает пять.
     assert vtc.split_message("😀" * 6 + " конец", 10) == ["😀" * 5, "😀 конец"]
-    assert vtc.split_message("один два три", 8) == ["один два", "три"]
+    assert vtc.split_message("один два три", 8) == ["один два", " три"]
     assert vtc.split_message("коротко", 10) == ["коротко"]
     assert vtc.split_message("😀😀", 1) == ["😀", "😀"]
 
@@ -561,7 +562,9 @@ def test_card(live, upstream):
 
 def test_card_expires(live, monkeypatch):
     did = post_audio(live).json()["id"]
-    monkeypatch.setattr(vtc, "HISTORY_TTL", 0)
+    settle(live)
+    expiry = vtc._history[did].seq / 1e6 + vtc.HISTORY_TTL + 1
+    monkeypatch.setattr(vtc.time, "time", lambda: expiry)
     assert live.get(f"/vtc/{did}").status_code == 404
 
 
@@ -726,3 +729,242 @@ def test_stats(live, upstream):
     assert s["dictations"] == 2 and s["errors"] == {"llm": 1}
     assert s["stages"]["asr"]["count"] == 2 and s["stages"]["llm"]["count"] == 2
     assert s["delivery"]["clipboard"] == {"ok": 1, "skipped": 1}
+
+
+def test_active_dictation_survives_history_limit(live, upstream, monkeypatch):
+    monkeypatch.setattr(vtc, "HISTORY_MAX", 1)
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def asr(audio, mime, client):
+            calls.append(audio)
+            if audio == b"A":
+                started.set()
+                await release.wait()
+            return "текст"
+
+        monkeypatch.setattr(vtc, "transcribe", asr)
+        async def request(audio, key):
+            async def receive():
+                return {"type": "http.request", "body": audio, "more_body": False}
+            req = Request({"type": "http", "app": vtc.app,
+                           "headers": [(b"content-type", b"audio/mp4")]}, receive)
+            return await vtc.process(req, to="", idempotency_key=key)
+
+        first = asyncio.create_task(request(b"A", "a"))
+        await started.wait()
+        await request(b"B", "b")
+        again = asyncio.create_task(request(b"A", "a"))
+        await asyncio.sleep(0)
+        release.set()
+        responses = await asyncio.gather(first, again)
+        assert responses[0].body == responses[1].body
+        assert calls == [b"A", b"B"]
+
+    live.portal.call(run)
+
+
+def test_failed_key_keeps_audio_binding(live, upstream):
+    upstream.asr = lambda req: httpx.Response(500)
+    assert post_audio(live, headers={"Idempotency-Key": "k"}).status_code == 502
+    assert post_audio(live, b"OTHER", headers={"Idempotency-Key": "k"}).status_code == 409
+    upstream.asr = lambda req: httpx.Response(200, json={"text": "текст"})
+    assert post_audio(live, headers={"Idempotency-Key": "k"}).status_code == 200
+
+
+def test_telegram_split_preserves_code_exactly():
+    text = "x" * 4080 + "\n    return '  value  '\n\n    next_line\n"
+    parts = vtc.split_message(text, vtc.TG_LIMIT - 10)
+    assert "".join(parts) == text
+    assert all(vtc._units(p) <= vtc.TG_LIMIT - 10 for p in parts)
+
+
+@pytest.mark.parametrize("content", ["", " \n\t"])
+def test_empty_prompt_fails_readiness_and_preserves_raw(live, upstream, content):
+    vtc.PROMPT_PATH.write_text(content, encoding="utf-8")
+    vtc.DICTIONARY_PATH.write_text("Иванов — фамилия", encoding="utf-8")
+    with pytest.raises(ValueError):
+        live.get("/vtc/health")
+    r = post_audio(live)
+    assert r.status_code == 500 and r.json()["stage"] == "prompt"
+    assert r.json()["raw"] == "сырой текст"
+    assert upstream.count("llm") == 0
+
+
+def test_state_survives_service_restart(monkeypatch, upstream):
+    monkeypatch.setattr(vtc.time, "time_ns", lambda: 1_800_000_000_000_000_000)
+    monkeypatch.setattr(vtc.time, "time", lambda: 1_800_000_000.0)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(upstream.handler)))
+    upstream.clip = lambda req: httpx.Response(503)
+    headers = {"Idempotency-Key": "durable"}
+    with TestClient(vtc.app) as first:
+        did = post_audio(first, path="/vtc?to=clipboard", headers=headers).json()["id"]
+        settle(first)
+        original = first.get("/vtc/clipboard/pending").json()["items"]
+    vtc._history.clear()
+    with TestClient(vtc.app) as restarted:
+        assert restarted.get("/vtc/clipboard/pending").json()["items"] == original
+        assert post_audio(restarted, path="/vtc?to=clipboard", headers=headers).json()["id"] == did
+        assert post_audio(restarted, b"OTHER", headers=headers).status_code == 409
+        restarted.delete(f"/vtc/clipboard/pending?ids={did}")
+    with TestClient(vtc.app) as again:
+        assert again.get("/vtc/clipboard/pending").json() == {"items": []}
+    assert upstream.count("asr") == upstream.count("llm") == 1
+
+
+def test_interrupted_state_is_recoverable(live):
+    async def interrupt():
+        d = vtc._new("proof", ("clipboard", "telegram"), audio_sha256="digest", key="key")
+        d.raw, d.text = "raw", "text"
+        d.done.set()
+        d.delivery = {"clipboard": "pending", "telegram": "pending", "journal": "skipped"}
+        d.telegram_sent, d.telegram_uncertain = 1, True
+        await vtc._persist(d)
+        vtc._close_state()
+        vtc._open_state()
+        return d.id
+
+    did = live.portal.call(interrupt)
+    card = live.get(f"/vtc/{did}").json()
+    assert card["telegram"] == {"sent": 1, "uncertain": True}
+    assert card["delivery"]["clipboard"].startswith("uncertain")
+    assert live.get("/vtc/clipboard/pending").json()["items"][0]["id"] == did
+    assert live.post(f"/vtc/{did}/resend").status_code == 409
+
+
+def test_pending_is_not_evicted_and_capacity_is_explicit(live, upstream, monkeypatch):
+    monkeypatch.setattr(vtc, "HISTORY_MAX", 1)
+    monkeypatch.setattr(vtc, "STATE_MAX", 2)
+    upstream.clip = lambda req: httpx.Response(503)
+    first = post_audio(live, b"A", path="/vtc?to=clipboard").json()["id"]
+    settle(live)
+    second = post_audio(live, b"B", path="/vtc?to=clipboard").json()["id"]
+    settle(live)
+    assert {d["id"] for d in live.get("/vtc/clipboard/pending").json()["items"]} == {first, second}
+    assert post_audio(live, b"C").status_code == 503
+    assert upstream.count("asr") == 2
+
+
+def test_revise_preview_and_explicit_delivery(live, upstream):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    settle(live)
+    r = live.post(f"/vtc/{source}/revise", json={"raw": "Иванов должен 20 рублей"})
+    assert r.status_code == 200
+    raw_id = r.json()["id"]
+    assert upstream.sent("llm")[-1]["messages"][1]["content"] == "Иванов должен 20 рублей"
+    final = "Иванов должен 30 рублей"
+    r = live.post(f"/vtc/{raw_id}/revise", json={"text": final})
+    settle(live)
+    assert upstream.count("tg") == upstream.count("clip") == 0
+    assert not vtc.NOTES_FILE.exists()
+    assert upstream.count("llm") == 2
+    final_id = r.json()["id"]
+    r = live.post(f"/vtc/{final_id}/redo?to=clipboard")
+    settle(live)
+    assert r.json()["text"] == final
+    assert upstream.sent("clip")[0]["message"] == final
+    assert live.get(f"/vtc/{source}").json()["raw"] == "сырой текст"
+    assert live.get(f"/vtc/{final_id}").json()["source"] == raw_id
+    assert upstream.count("asr") == 1 and upstream.count("llm") == 2
+
+
+@pytest.mark.parametrize("body", [{}, {"raw": "x", "text": "y"}, {"raw": "  "}, {"text": 123}])
+def test_revise_rejects_invalid_input(live, body):
+    did = post_audio(live, path="/vtc?to=").json()["id"]
+    assert live.post(f"/vtc/{did}/revise", json=body).status_code in (400, 422)
+
+
+def test_revision_body_limit_prevents_new_card(live, monkeypatch):
+    did = post_audio(live, path="/vtc?to=").json()["id"]
+    monkeypatch.setattr(vtc, "MAX_REVISION_BYTES", 32)
+    for content in (b'x' * 64, iter([b'x' * 16] * 4)):
+        assert live.post(f"/vtc/{did}/revise", content=content).status_code == 413
+    assert len(vtc._history) == 1
+
+
+def test_resend_only_failed_parts_after_restart(live, upstream, monkeypatch):
+    monkeypatch.setattr(vtc, "TG_LIMIT", 60)
+    upstream.llm = lambda req: httpx.Response(200, json=llm_reply("x" * 130))
+    upstream.tg = lambda req: httpx.Response(400 if json.loads(req.content)["text"].startswith("(2/3)") else 200,
+                                             json={"ok": True})
+    did = post_audio(live).json()["id"]
+    settle(live)
+    before = vtc.NOTES_FILE.read_bytes()
+    assert live.get(f"/vtc/{did}").json()["telegram"]["sent"] == 1
+
+    async def restart():
+        vtc._close_state()
+        vtc._open_state()
+    live.portal.call(restart)
+    upstream.tg = lambda req: httpx.Response(200, json={"ok": True})
+    assert live.post(f"/vtc/{did}/resend").status_code == 200
+    settle(live)
+    assert [m["text"].split()[0] for m in upstream.sent("tg")] == ["(1/3)", "(2/3)", "(2/3)", "(3/3)"]
+    assert upstream.count("clip") == upstream.count("asr") == upstream.count("llm") == 1
+    assert vtc.NOTES_FILE.read_bytes() == before
+    assert live.get(f"/vtc/{did}").json()["delivery"] == dict.fromkeys(vtc.TARGETS, "ok")
+    assert live.post(f"/vtc/{did}/resend").status_code == 200
+    settle(live)
+    assert upstream.count("tg") == 4
+    stats = live.get("/vtc/stats").json()["delivery"]
+    assert stats["clipboard"] == stats["journal"] == {"ok": 1}
+
+
+def test_telegram_lost_response_requires_explicit_retry(live, upstream):
+    def lost(req):
+        raise httpx.ReadTimeout("lost", request=req)
+    upstream.tg = lost
+    did = post_audio(live).json()["id"]
+    settle(live)
+    assert upstream.count("tg") == 1
+    assert live.get(f"/vtc/{did}").json()["telegram"]["uncertain"] is True
+    assert live.post(f"/vtc/{did}/resend").status_code == 409
+    upstream.tg = lambda req: httpx.Response(200, json={"ok": True})
+    assert live.post(f"/vtc/{did}/resend?confirm_uncertain=1").status_code == 200
+    settle(live)
+    assert upstream.count("tg") == 2
+    assert upstream.count("clip") == 1
+
+
+def test_cancel_before_delivery_launch_does_not_leave_redo_active(live, monkeypatch):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    settle(live)
+    original = vtc._prepare_delivery
+
+    async def run():
+        prepared, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(*args, **kwargs):
+            await original(*args, **kwargs)
+            prepared.set()
+            await release.wait()
+
+        monkeypatch.setattr(vtc, "_prepare_delivery", pause)
+        request = Request({"type": "http", "app": vtc.app})
+        task = asyncio.create_task(vtc.redo(source, request, to="clipboard"))
+        await prepared.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        d = next(d for d in vtc._history.values() if d.source == source)
+        assert d.done.is_set() and d.delivery_done.is_set()
+        assert d.delivery["clipboard"] == "cancelled"
+
+    live.portal.call(run)
+    monkeypatch.setattr(vtc, "_prepare_delivery", original)
+    assert live.post(f"/vtc/{source}/redo?to=clipboard").status_code == 200
+
+
+def test_new_actions_require_auth_and_review_shell_has_no_data(live, monkeypatch):
+    did = post_audio(live, path="/vtc?to=").json()["id"]
+    monkeypatch.setattr(vtc, "WEBHOOK_TOKEN", "secret")
+    for action in ("revise", "resend"):
+        assert live.post(f"/vtc/{did}/{action}", json={"text": "private"}).status_code == 401
+    shell = live.get("/vtc/review")
+    assert shell.status_code == 200 and "сырой текст" not in shell.text
+    assert shell.headers["cache-control"] == "no-store"
+    assert live.get(f"/vtc/{did}/review").status_code == 200
+    assert live.get("/vtc/review.js").status_code == live.get("/vtc/review.css").status_code == 200

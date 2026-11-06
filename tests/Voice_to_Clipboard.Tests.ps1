@@ -243,6 +243,28 @@ Describe 'Sync-Pending' {
         Should -Invoke Confirm-Pending -Times 0
     }
 
+    It 'настоящая ошибка замены файла не подтверждает очередь' {
+        Add-History $state.HistoryPath @(@{ id = 'old'; seq = 1; text = 'old' }) 20
+        $locked = [IO.File]::Open($state.HistoryPath, 'Open', 'Read', 'Read')
+        try {
+            $ErrorActionPreference = 'Continue'
+            Sync-Pending 'u' $null $state
+            Should -Invoke Confirm-Pending -Times 0
+            @(Read-History $state.HistoryPath).id | Should -Be @('old')
+        } finally { $locked.Dispose() }
+    }
+
+    It 'весь импорт сверх лимита сохраняется даже при более свежей истории' {
+        Add-History $state.HistoryPath @(@{ id = 'newer'; seq = 999; text = 'newer' }) 20
+        $script:pending = @(1..25 | ForEach-Object {
+            [pscustomobject]@{ id = "p$_"; seq = $_; age_s = 3000; text = "text $_" }
+        })
+        Sync-Pending 'u' $null $state
+        $saved = @(Read-History $state.HistoryPath).id
+        foreach ($item in $pending) { $saved | Should -Contain $item.id }
+        Should -Invoke Confirm-Pending -Times 1 -Exactly -ParameterFilter { $Ids.Count -eq 25 }
+    }
+
     It 'не применяет: <name>' -TestCases @(
         @{ name = 'без -AutoApply (периодический забор)'; auto = $false; maxAge = 600; last = 0 }
         @{ name = 'самая свежая старше предела'; auto = $true; maxAge = 30; last = 0 }
@@ -264,6 +286,36 @@ Describe 'Sync-Pending' {
         Should -Invoke Show-Toast -Times 0
         Should -Invoke Confirm-Pending -Times 0
         Test-Path $state.HistoryPath | Should -BeFalse
+    }
+}
+
+Describe 'Persisted clipboard order' {
+    BeforeEach {
+        $script:path = Join-Path $TestDrive "seq-$([guid]::NewGuid()).json"
+        Mock Set-Clipboard { }
+        Mock Show-Toast { }
+    }
+
+    It 'перезапуск и сокращение истории не снимают границу применённых seq' {
+        $state = New-ListenerState $path 1
+        $null = Invoke-Dictation @{ Text = 'new'; Seq = 200; Id = 'new' } $state
+        Add-History $path @(@{ id = 'not-applied'; seq = 300; text = 'pending'; unread = $true }) 1
+        $restarted = New-ListenerState $path 1
+        $restarted.LastSeq | Should -Be 200
+        $r = Invoke-Dictation @{ Text = 'old'; Seq = 100; Id = 'old' } $restarted
+        $r.Body.applied | Should -BeFalse
+        Should -Invoke Set-Clipboard -Times 1 -Exactly
+    }
+
+    It 'применение при старте сохраняет seq, а простой импорт не поднимает его' {
+        Mock Get-Pending { @([pscustomobject]@{ id = 'new'; seq = 200; age_s = 1; text = 'new' }) }
+        Mock Confirm-Pending { }
+        $state = New-ListenerState $path 20
+        Sync-Pending 'u' $null $state
+        (New-ListenerState $path 20).LastSeq | Should -Be 0
+        Remove-Item -LiteralPath $path
+        Sync-Pending 'u' $null $state -AutoApply
+        (New-ListenerState $path 20).LastSeq | Should -Be 200
     }
 }
 

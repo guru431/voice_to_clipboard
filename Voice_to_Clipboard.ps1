@@ -80,24 +80,65 @@ function Get-Dictation([string]$ContentType, [byte[]]$Bytes) {
     @{ Status = 200; Text = $text; Seq = $seq; Id = [string]$json.id }
 }
 
-function Read-History([string]$Path) {
+function Read-History([string]$Path, [switch]$Strict) {
     if (-not (Test-Path -LiteralPath $Path)) { return @() }
     try { @(([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json).items) }
-    catch { Write-Host "История не читается: $($_.Exception.Message)" -ForegroundColor Yellow; @() }
+    catch { if ($Strict) { throw }; Write-Host "История не читается: $($_.Exception.Message)" -ForegroundColor Yellow; @() }
 }
 
 # Новые записи — в начало, без повторов по id (диктовка могла прийти и напрямую, и из очереди),
-# не больше $Max. Запись через временный файл: «Вернуть диктовку» читает историю в любой момент.
-function Add-History([string]$Path, [object[]]$Items, [int]$Max) {
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-    $keep = @(@($Items) + @(Read-History $Path) |
-        Sort-Object { [long]$_.seq } -Descending |
-        Where-Object { -not $_.id -or $seen.Add([string]$_.id) } |
-        Select-Object -First $Max)
+# Не больше $Max прочитанных; импорт очереди сохраняется целиком до явного выбора пользователем.
+function Write-LocalFile([string]$Path, [string]$Text) {
     $dir = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    [IO.File]::WriteAllText("$Path.tmp", (ConvertTo-Json @{ items = $keep } -Depth 3), (New-Object Text.UTF8Encoding $false))
-    Move-Item -LiteralPath "$Path.tmp" -Destination $Path -Force
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+    try {
+        [IO.File]::WriteAllText("$Path.tmp", $Text, (New-Object Text.UTF8Encoding $false))
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace("$Path.tmp", $Path, [NullString]::Value) }
+        else { [IO.File]::Move("$Path.tmp", $Path) }
+    } finally {
+        if ([IO.File]::Exists("$Path.tmp")) { Remove-Item -LiteralPath "$Path.tmp" -ErrorAction SilentlyContinue }
+    }
+}
+
+function Add-History([string]$Path, [object[]]$Items, [int]$Max) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Path).ToLowerInvariant()))) }
+    finally { $hash.Dispose() }
+    $mutex = New-Object Threading.Mutex($false, "Local\VoiceHistory-$key")
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne(2000) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw 'History is busy' }
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+        $ordered = @(@($Items) + @(Read-History $Path -Strict) |
+            Where-Object { -not $_.id -or $seen.Add([string]$_.id) } |
+            Sort-Object { [long]$_.seq } -Descending)
+        $read = 0
+        $keep = @($ordered | Where-Object { if ($_.unread) { $true } else { $read++; $read -le $Max } })
+        Write-LocalFile $Path (ConvertTo-Json @{ items = $keep } -Depth 3)
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function New-ListenerState([string]$Path, [int]$Max) {
+    $last = [long]0
+    if ([IO.File]::Exists("$Path.seq")) {
+        $last = [long][IO.File]::ReadAllText("$Path.seq")
+        if ($last -lt 0) { throw 'Invalid persisted seq' }
+    }
+    # Только явная отметка применения: запись из очереди сама по себе буфер не меняла.
+    foreach ($item in @(Read-History $Path)) {
+        if ($item.applied -and [long]$item.seq -gt $last) { $last = [long]$item.seq }
+    }
+    @{ LastSeq = $last; HistoryPath = $Path; HistoryMax = $Max }
+}
+
+function Save-LastSeq([hashtable]$State, [long]$Seq) {
+    $State.LastSeq = $Seq
+    Write-LocalFile "$($State.HistoryPath).seq" ([string]$Seq)
 }
 
 function Add-HistorySafe([hashtable]$State, [object[]]$Items) {
@@ -158,6 +199,8 @@ function Invoke-Dictation([hashtable]$Dictation, [hashtable]$State) {
     $entry = @{ id = $Dictation.Id; received = (Get-Date).ToString('s'); text = $text
                 seq = $(if ($null -ne $seq) { $seq } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000 }) }
     if ($null -ne $seq -and $seq -le $State.LastSeq) {
+        try { Save-LastSeq $State $State.LastSeq }
+        catch { return @{ Status = 503; Body = @{ ok = $false; applied = $false; error = 'seq not saved' } } }
         Write-Host "Устаревшая диктовка seq=$seq (последняя $($State.LastSeq)): буфер не изменён" -ForegroundColor Yellow
         Add-HistorySafe $State @($entry)
         $null = Show-ToastSafe 'Устаревшая диктовка — буфер не изменён' $text
@@ -168,7 +211,11 @@ function Invoke-Dictation([hashtable]$Dictation, [hashtable]$State) {
         Write-Host "Буфер обмена недоступен: $($_.Exception.Message)" -ForegroundColor Red
         return @{ Status = 503; Body = @{ ok = $false; applied = $false; error = "clipboard: $($_.Exception.Message)" } }
     }
-    if ($null -ne $seq) { $State.LastSeq = $seq }
+    if ($null -ne $seq) {
+        try { Save-LastSeq $State $seq }
+        catch { return @{ Status = 503; Body = @{ ok = $false; applied = $true; error = 'seq not saved' } } }
+    }
+    $entry.applied = $true
     Add-HistorySafe $State @($entry)
     Write-Host "Received and copied: $text"
     $toast = Show-ToastSafe 'В буфере обмена:' $text
@@ -248,17 +295,17 @@ function Sync-Pending([string]$Url, [string]$Auth, [hashtable]$State, [switch]$A
     try {
         if ($items.Count -gt 0) {
             Add-History $State.HistoryPath @($items | ForEach-Object {
-                @{ id = $_.id; seq = [long]$_.seq; received = $now.AddSeconds(-[double]$_.age_s).ToString('s'); text = $_.text } }) $State.HistoryMax
+                @{ id = $_.id; seq = [long]$_.seq; received = $now.AddSeconds(-[double]$_.age_s).ToString('s'); text = $_.text; unread = $true } }) $State.HistoryMax
         }
         Confirm-Pending $Url $Auth @($all | ForEach-Object { [string]$_.id })
-    } catch { Write-Host "Очередь не подтверждена, сервис отдаст её снова: $($_.Exception.Message)" -ForegroundColor Yellow }
+    } catch { Write-Host "Очередь не подтверждена, сервис отдаст её снова: $($_.Exception.Message)" -ForegroundColor Yellow; return }
     if ($items.Count -eq 0) { return }
     $newest = $items | Sort-Object { [long]$_.seq } | Select-Object -Last 1
     $applied = $false
     if ($AutoApply -and [double]$newest.age_s -le $MaxAgeS -and [long]$newest.seq -gt $State.LastSeq) {
         try {
             Set-ClipboardText $newest.text
-            $State.LastSeq = [long]$newest.seq
+            Save-LastSeq $State ([long]$newest.seq)
             $applied = $true
         } catch { Write-Host "Буфер обмена недоступен: $($_.Exception.Message)" -ForegroundColor Red }
     }
@@ -275,7 +322,7 @@ function Sync-Pending([string]$Url, [string]$Auth, [hashtable]$State, [switch]$A
 
 # «Вернуть диктовку»: выбор одной из последних диктовок приложения → в буфер.
 function Invoke-Restore([string]$Path) {
-    $rows = @(Read-History $Path | ForEach-Object { [pscustomobject]@{ 'Время' = $_.received; 'Текст' = $_.text } })
+    $rows = @(Read-History $Path | ForEach-Object { [pscustomobject]@{ Id = $_.id; 'Время' = $_.received; 'Текст' = $_.text } })
     if ($rows.Count -eq 0) {
         $null = Show-ToastSafe 'Вернуть диктовку' 'История диктовок пуста'
         return
@@ -283,6 +330,14 @@ function Invoke-Restore([string]$Path) {
     $pick = $rows | Out-GridView -Title 'Вернуть диктовку в буфер обмена' -OutputMode Single
     if (-not $pick) { return }
     Set-ClipboardText $pick.'Текст'
+    # Явно выбранная запись больше не защищена как непрочитанная.
+    foreach ($item in @(Read-History $Path)) {
+        if ($item.id -eq $pick.Id) {
+            $item | Add-Member -NotePropertyName unread -NotePropertyValue $false -Force
+            Add-History $Path @($item) $historyMax
+            break
+        }
+    }
     $null = Show-ToastSafe 'В буфере обмена:' $pick.'Текст'
 }
 
@@ -305,7 +360,7 @@ $config = @{
     MaxBytes     = $maxBodyBytes
     TimeoutMs    = $bodyTimeoutMs
 }
-$state = @{ LastSeq = [long]0; HistoryPath = $historyPath; HistoryMax = $historyMax }
+$state = New-ListenerState $historyPath $historyMax
 if ($config.ExpectedAuth) { Write-Host "Auth: требуется Bearer-токен" } else { Write-Host "Auth: выключена (CLIPBOARD_AUTH=off)" }
 
 $listener = New-Object System.Net.HttpListener

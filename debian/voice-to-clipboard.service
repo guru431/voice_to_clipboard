@@ -9,6 +9,7 @@ User=www-data
 Group=www-data
 StateDirectory=voice_to_clipboard
 StateDirectoryMode=0700
+UMask=0077
 WorkingDirectory=/opt/voice_to_clipboard
 EnvironmentFile=/etc/voice_to_clipboard/voice_to_clipboard.env
 ExecStart=/opt/voice_to_clipboard/.venv/bin/uvicorn voice_to_clipboard:app --host 0.0.0.0 --port 43171

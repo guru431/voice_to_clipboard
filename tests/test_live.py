@@ -1,11 +1,14 @@
 """Живые проверки: редактор и распознавание через шлюз, приёмка всей цепочки.
 
-integration — набор диктовок с числами, отрицаниями, именами и кодом идёт в настоящий
-шлюз (роль `chat`, маршрут распознавания) и проверяет, что факты дошли до итога.
+integration — отдельно проверяет редактор на заданном raw и качество ASR на аудио.
+Эти проверки не доказывают фактическую доставку: её проверяет только manual.
 Нужен ключ потребителя: `LLM_API_KEY=<ключ API шлюза>`. Промпты — из debian/.
 Записи для распознавания — в каталоге `VTC_ASR_SAMPLES` вне репозитория (голос — личные данные):
 `<имя>.m4a|.ogg|.wav|.mp3` и рядом `<имя>.txt` с эталоном — фразами по строке или всем текстом;
-из каждой строки в распознанном должно найтись не меньше ASR_RECALL слов.
+из каждой строки в распознанном должно найтись не меньше ASR_RECALL слов в исходном порядке.
+Обязателен `<имя>.facts.txt`: чувствительные фрагменты по строке (отрицания вместе с глаголом,
+числа с единицами, кто/что/когда). Каждый фрагмент должен сохраниться целиком и по порядку.
+Без этого файла образец не считается проверенным. Голосовые образцы хранятся вне git.
 
 manual — приёмка боевой цепочки: настоящая диктовка уходит в буфер work, Telegram и журнал.
 Запускается только с `VTC_LIVE_CONFIRM=yes`, адресом `VTC_LIVE_URL`, `WEBHOOK_TOKEN` и
@@ -17,6 +20,7 @@ import os
 import re
 import time
 from pathlib import Path
+from difflib import SequenceMatcher
 
 import httpx
 import pytest
@@ -30,6 +34,26 @@ ASR_RECALL = 0.85
 
 def words(text):
     return re.findall(r"\w+", text.lower().replace("ё", "е"))
+
+
+def check_asr(text, reference, facts):
+    heard = words(text)
+    for line in reference.splitlines():
+        if expected := words(line):
+            matched = sum(block.size for block in SequenceMatcher(None, expected, heard, autojunk=False).get_matching_blocks())
+            recall = matched / len(expected)
+            assert recall >= ASR_RECALL, f"{recall:.0%} слов по порядку «{line}» в «{text}»"
+    fragments = [words(line) for line in facts.splitlines() if words(line)]
+    assert fragments, "нужны чувствительные фрагменты в .facts.txt"
+    # Фрагменты должны идти и внутри строки, и между строками в объявленном порядке.
+    cursor = 0
+    for fragment in fragments:
+        for start in range(cursor, len(heard) - len(fragment) + 1):
+            if heard[start:start + len(fragment)] == fragment:
+                cursor = start + len(fragment)
+                break
+        else:
+            raise AssertionError(f"нет чувствительного фрагмента по порядку «{' '.join(fragment)}» в «{text}»")
 
 # Ответ редактора-собеседника вместо правки — такие попадали в журнал до 2026-10-21.
 CHATTER = r"пришлите|отправьте|предоставьте|транскри|слышу|не содержит"
@@ -90,6 +114,8 @@ def _samples():
 @pytest.mark.parametrize("sample", _samples() or [pytest.param(None, marks=pytest.mark.skip(
     reason="нет записей: VTC_ASR_SAMPLES не задан или пуст"))], ids=lambda p: p.stem if p else "none")
 def test_asr_keeps_phrases(gateway, sample):
+    facts_path = sample.with_suffix(".facts.txt")
+    assert facts_path.is_file(), f"нужны чувствительные фрагменты: {facts_path.name}"
     async def run():
         async with httpx.AsyncClient() as client:
             return await vtc.transcribe(sample.read_bytes(), AUDIO_TYPES[sample.suffix], client)
@@ -97,11 +123,28 @@ def test_asr_keeps_phrases(gateway, sample):
     started = time.monotonic()
     text = asyncio.run(run())
     print(f"\n[{sample.stem}] {time.monotonic() - started:.1f} с: {text}")
-    heard = set(words(text))
-    for line in sample.with_suffix(".txt").read_text(encoding="utf-8").splitlines():
-        if expected := words(line):
-            recall = sum(w in heard for w in expected) / len(expected)
-            assert recall >= ASR_RECALL, f"{recall:.0%} слов «{line}» в «{text}»"
+    check_asr(text, sample.with_suffix(".txt").read_text(encoding="utf-8"),
+              facts_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("heard", [
+    "я согласен подписывать этот договор сегодня без согласования с юристом",
+    "юристом с согласования без сегодня договор этот подписывать согласен не я",
+])
+def test_asr_checker_rejects_changed_meaning(heard):
+    reference = "я не согласен подписывать этот договор сегодня без согласования с юристом"
+    with pytest.raises(AssertionError):
+        check_asr(heard, reference, "не согласен подписывать")
+
+
+def test_asr_checker_requires_facts_order_and_repetitions():
+    text = "Иван не платит 20 рублей сегодня, Анна не платит 30 рублей завтра"
+    facts = "Иван не платит 20 рублей сегодня\nАнна не платит 30 рублей завтра"
+    check_asr(text, text, facts)
+    with pytest.raises(AssertionError):
+        check_asr("Анна не платит 30 рублей завтра, Иван не платит 20 рублей сегодня", text, facts)
+    with pytest.raises(AssertionError):
+        check_asr("не верю", "не не верю", "не не верю")
 
 
 @pytest.mark.manual
