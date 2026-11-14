@@ -7,9 +7,11 @@ httpx.MockTransport; журнал пишется во временный кат�
 
 import asyncio
 import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import httpx
 import pytest
@@ -833,6 +835,91 @@ def test_interrupted_state_is_recoverable(live):
     assert card["delivery"]["clipboard"].startswith("uncertain")
     assert live.get("/vtc/clipboard/pending").json()["items"][0]["id"] == did
     assert live.post(f"/vtc/{did}/resend").status_code == 409
+
+
+@pytest.mark.parametrize("incompatible", ["extra", "missing", "json", "date", "seq"])
+def test_incompatible_state_does_not_block_pending_cards(monkeypatch, upstream, caplog, incompatible):
+    monkeypatch.setattr(vtc.time, "time_ns", lambda: 1_800_000_000_000_000_000)
+    monkeypatch.setattr(vtc.time, "time", lambda: 1_800_000_000.0)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(upstream.handler)))
+    upstream.clip = lambda req: httpx.Response(503)
+    with TestClient(vtc.app) as first:
+        did = post_audio(first, path="/vtc?to=clipboard").json()["id"]
+        settle(first)
+        pending = first.get("/vtc/clipboard/pending").json()["items"]
+    with closing(sqlite3.connect(vtc.STATE_PATH)) as db, db:
+        data = json.loads(db.execute("SELECT data FROM dictations WHERE id = ?", (did,)).fetchone()[0])
+        data["id"] = "incompatible"
+        if incompatible == "extra":
+            data["old_field"] = "private dictation content"
+        elif incompatible == "missing":
+            del data["mode"]
+        elif incompatible == "date":
+            data["received"] = "invalid"
+        elif incompatible == "seq":
+            data["seq"] = "invalid"
+        payload = "invalid JSON" if incompatible == "json" else json.dumps(data)
+        db.execute("INSERT INTO dictations VALUES (?, ?)", ("incompatible", payload))
+    for _ in range(2):
+        with TestClient(vtc.app) as restarted:
+            assert restarted.get("/vtc/clipboard/pending").json()["items"] == pending
+            assert restarted.get("/vtc/health").status_code == 200
+        with closing(sqlite3.connect(vtc.STATE_PATH)) as db:
+            assert db.execute("SELECT data FROM dictations WHERE id = 'incompatible'").fetchone() == (payload,)
+    assert "incompatible" in caplog.text
+    assert "private dictation content" not in caplog.text
+
+
+@pytest.mark.parametrize("point", ["initial", "asr", "delivery", "final", "fallback"])
+def test_internal_failure_returns_card_and_allows_retry(live, upstream, monkeypatch, point):
+    original = vtc._write_state
+
+    def fail(did, payload, deleted):
+        data = json.loads(payload) if payload else {}
+        if (point == "initial" or
+                point == "asr" and data.get("raw") and not data.get("text") or
+                point in ("delivery", "fallback") and "pending" in data.get("delivery", {}).values() or
+                point == "final" and data.get("done")):
+            raise sqlite3.OperationalError("private storage details")
+        return original(did, payload, deleted)
+
+    monkeypatch.setattr(vtc, "_write_state", fail)
+    if point == "fallback":
+        upstream.llm = lambda req: httpx.Response(503)
+    headers = {"Idempotency-Key": "internal-failure"}
+    response = post_audio(live, headers=headers)
+    body = response.json()
+    assert response.status_code == 500
+    assert body.items() >= {"ok": False, "stage": "internal", "error": "внутренняя ошибка"}.items()
+    assert "private storage details" not in response.text
+    card = live.get(f"/vtc/{body['id']}").json()
+    assert card["error"]["stage"] == "internal"
+    assert live.get("/vtc/stats").json()["errors"]["internal"] == 1
+    assert vtc._history[body["id"]].done.is_set()
+    monkeypatch.setattr(vtc, "_write_state", original)
+    settle(live)
+    upstream.llm = lambda req: httpx.Response(200, json=llm_reply("готовый текст"))
+    retry = post_audio(live, headers=headers)
+    assert retry.status_code == 200
+    assert retry.json()["id"] != body["id"]
+
+
+@pytest.mark.parametrize("action", ["redo", "revise"])
+def test_ready_text_storage_failure_returns_card(live, monkeypatch, action):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    settle(live)
+
+    def fail(*args):
+        raise sqlite3.OperationalError("private storage details")
+
+    monkeypatch.setattr(vtc, "_write_state", fail)
+    response = live.post(f"/vtc/{source}/{action}?to=clipboard", json={"text": "ручная правка"})
+    assert response.status_code == 500
+    body = response.json()
+    assert body["id"] != source
+    assert body["stage"] == "internal"
+    assert live.get(f"/vtc/{body['id']}").json()["error"]["stage"] == "internal"
 
 
 def test_pending_is_not_evicted_and_capacity_is_explicit(live, upstream, monkeypatch):

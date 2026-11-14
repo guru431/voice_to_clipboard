@@ -230,18 +230,26 @@ def _open_state() -> None:
         _db.execute("CREATE TABLE IF NOT EXISTS dictations (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
         _history.clear()
         _deleted.clear()
-        for (payload,) in _db.execute("SELECT data FROM dictations ORDER BY rowid"):
-            data = json.loads(payload)
-            done, delivery_done = data.pop("done"), data.pop("delivery_done")
-            data["received"] = datetime.fromisoformat(data["received"])
-            data["targets"] = tuple(data["targets"])
-            d = Dictation(**data)
-            if not done:
-                d.error = {"stage": "interrupted", "status": 503,
-                           "detail": "обработка прервана перезапуском; повторите то же аудио"}
-            if not delivery_done:
-                d.delivery = {t: "uncertain: перезапуск во время доставки" if v == "pending" else v
-                              for t, v in d.delivery.items()}
+        for did, payload in _db.execute("SELECT id, data FROM dictations ORDER BY rowid"):
+            try:
+                data = json.loads(payload)
+                done, delivery_done = data.pop("done"), data.pop("delivery_done")
+                data["received"] = datetime.fromisoformat(data["received"])
+                data["targets"] = tuple(data["targets"])
+                d = Dictation(**data)
+                if d.id != did or type(d.seq) is not int:
+                    raise ValueError("invalid identity or sequence")
+                if not done:
+                    d.error = {"stage": "interrupted", "status": 503,
+                               "detail": "обработка прервана перезапуском; повторите то же аудио"}
+                if not delivery_done:
+                    d.delivery = {t: "uncertain: перезапуск во время доставки" if v == "pending" else v
+                                  for t, v in d.delivery.items()}
+            except (TypeError, ValueError, KeyError, AttributeError) as e:
+                # Не удалять и не перезаписывать: запись остаётся для восстановления
+                # совместимой версией. Содержимое диктовки не попадает в журнал ошибок.
+                log.error("state %s: incompatible record (%s); kept in database", did, type(e).__name__)
+                continue
             d.done.set()
             d.delivery_done.set()
             _history[d.id] = d
@@ -721,15 +729,36 @@ async def _start_delivery(d: Dictation, text: str, client: httpx.AsyncClient,
     _fire(deliver(d, text, client, targets), name=f"deliver {d.id}")
 
 
+def _internal_error(d: Dictation, error: Exception) -> None:
+    if not d.error or d.error["stage"] != "internal":
+        _stats["errors"]["internal"] += 1
+    d.error = {"stage": "internal", "status": 500, "detail": "внутренняя ошибка"}
+    log.error("%s internal: %s", d.id, type(error).__name__)
+
+
+async def _finish(d: Dictation) -> None:
+    if d.text is None and d.error is None:
+        _internal_error(d, RuntimeError("processing interrupted"))
+    if not d.delivery:
+        d.delivery_done.set()
+    try:
+        await _persist(d, done=True)
+    except Exception as e:
+        # Даже при недоступном диске клиент получает id и ошибку, а ожидающие повторы
+        # освобождаются. Сохранность в БД в этом случае гарантировать нельзя.
+        _internal_error(d, e)
+    finally:
+        d.done.set()
+
+
 async def _ready_text(d: Dictation, text: str, client: httpx.AsyncClient) -> None:
     d.text = text
     try:
         await _start_delivery(d, text, client)
+    except Exception as e:
+        _internal_error(d, e)
     finally:
-        try:
-            await _persist(d, done=True)
-        finally:
-            d.done.set()
+        await _finish(d)
 
 
 async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = None,
@@ -760,16 +789,14 @@ async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = 
             # правки; в буфер — нет, сырая речь не выдаётся за отредактированный текст.
             note = f"⚠️ Редактор не ответил ({e.detail}) — текст без правки, id {d.id}:\n\n{d.raw}"
             history = tuple(t for t in ("telegram", "journal") if t in d.targets)
-            await _start_delivery(d, note, client, history)
+            try:
+                await _start_delivery(d, note, client, history)
+            except Exception as error:
+                _internal_error(d, error)
+    except Exception as e:
+        _internal_error(d, e)
     finally:
-        if d.text is None and d.error is None:
-            d.error = {"stage": "internal", "status": 500, "detail": "внутренняя ошибка"}
-        if not d.delivery:
-            d.delivery_done.set()
-        try:
-            await _persist(d, done=True)
-        finally:
-            d.done.set()
+        await _finish(d)
 
 
 def _reply(d: Dictation) -> JSONResponse:

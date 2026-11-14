@@ -179,6 +179,34 @@ Describe 'Invoke-Dictation' {
     }
 }
 
+Describe 'Write-LocalFile' {
+    BeforeEach { $script:path = Join-Path $TestDrive "write-$([guid]::NewGuid()).txt" }
+
+    It 'повторяет атомарную замену, если файл освободился после первого отказа' {
+        Write-LocalFile $path 'old'
+        $script:locked = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+        Mock Start-Sleep { $script:locked.Dispose() }
+        try {
+            Write-LocalFile $path 'new'
+            [IO.File]::ReadAllText($path) | Should -Be 'new'
+            Should -Invoke Start-Sleep -Times 1 -Exactly
+            Test-Path "$path.tmp" | Should -BeFalse
+        } finally { $script:locked.Dispose() }
+    }
+
+    It 'длительная блокировка оставляет прежний файл и ошибку после трёх попыток' {
+        Write-LocalFile $path 'old'
+        $locked = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+        Mock Start-Sleep { }
+        try {
+            { Write-LocalFile $path 'new' } | Should -Throw
+            [IO.File]::ReadAllText($path) | Should -Be 'old'
+            Should -Invoke Start-Sleep -Times 2 -Exactly
+            Test-Path "$path.tmp" | Should -BeFalse
+        } finally { $locked.Dispose() }
+    }
+}
+
 Describe 'Add-History' {
     BeforeEach { $script:path = (Join-Path $TestDrive "h-$([guid]::NewGuid()).json") }
 
@@ -362,6 +390,16 @@ Describe 'Invoke-Restore' {
         Mock Out-GridView { }
         Invoke-Restore $path
         Should -Invoke Set-Clipboard -Times 0
+    }
+
+    It 'сбой записи истории после копирования не прерывает уведомление' {
+        Add-History $path @(@{ id = 'a'; seq = 1; text = 'первая'; unread = $true }) 20
+        Mock Out-GridView { $InputObject }
+        Mock Add-History { throw 'History is busy' }
+        { Invoke-Restore $path } | Should -Not -Throw
+        Should -Invoke Set-Clipboard -Times 1 -Exactly -ParameterFilter { $Value -eq 'первая' }
+        Should -Invoke Show-Toast -Times 1 -Exactly -ParameterFilter { $Title -eq 'В буфере обмена:' }
+        @(Read-History $path)[0].unread | Should -BeTrue
     }
 
     It 'истории нет — только уведомление' {

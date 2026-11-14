@@ -92,9 +92,19 @@ function Write-LocalFile([string]$Path, [string]$Text) {
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
     try {
-        [IO.File]::WriteAllText("$Path.tmp", $Text, (New-Object Text.UTF8Encoding $false))
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace("$Path.tmp", $Path, [NullString]::Value) }
-        else { [IO.File]::Move("$Path.tmp", $Path) }
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                [IO.File]::WriteAllText("$Path.tmp", $Text, (New-Object Text.UTF8Encoding $false))
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace("$Path.tmp", $Path, [NullString]::Value) }
+                else { [IO.File]::Move("$Path.tmp", $Path) }
+                break
+            } catch [IO.IOException] {
+                # Windows can briefly refuse replacement (sharing violation / error 1175).
+                # Recreate the temporary file on retry; a persistent failure still propagates.
+                if ($attempt -ge 3) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
     } finally {
         if ([IO.File]::Exists("$Path.tmp")) { Remove-Item -LiteralPath "$Path.tmp" -ErrorAction SilentlyContinue }
     }
@@ -334,7 +344,7 @@ function Invoke-Restore([string]$Path) {
     foreach ($item in @(Read-History $Path)) {
         if ($item.id -eq $pick.Id) {
             $item | Add-Member -NotePropertyName unread -NotePropertyValue $false -Force
-            Add-History $Path @($item) $historyMax
+            Add-HistorySafe @{ HistoryPath = $Path; HistoryMax = $historyMax } @($item)
             break
         }
     }

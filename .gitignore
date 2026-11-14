@@ -1,6 +1,7 @@
 __pycache__/
 .venv/
 .pytest_cache/
+.tmp/
 .env
 # Экспорт клиентов (Automate, Shortcuts) несёт WEBHOOK_TOKEN.
 *.flo
