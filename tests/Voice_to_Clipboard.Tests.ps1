@@ -224,6 +224,24 @@ Describe 'Add-History' {
         $items[0].text | Should -Be 'ёлка'
     }
 
+    It 'ограничивает прочитанные, сохраняя все непрочитанные: Max=<max>' -TestCases @(
+        @{ max = 2; expected = @('u7', 'r6', 'r5', 'u4', 'u1') }
+        @{ max = 0; expected = @('u7', 'u4', 'u1') }
+    ) {
+        Add-History $path @(
+            @{ id = 'r2'; seq = 2; text = 'read' }
+            @{ id = 'u1'; seq = 1; text = 'unread'; unread = $true }
+        ) $max
+        Add-History $path @(
+            @{ id = 'r3'; seq = 3; text = 'read' }
+            @{ id = 'u4'; seq = 4; text = 'unread'; unread = $true }
+            @{ id = 'r5'; seq = 5; text = 'read' }
+            @{ id = 'r6'; seq = 6; text = 'read' }
+            @{ id = 'u7'; seq = 7; text = 'unread'; unread = $true }
+        ) $max
+        @(Read-History $path).id | Should -Be $expected
+    }
+
     It 'битый файл — пустая история, а не ошибка' {
         Set-Content -LiteralPath $path -Value '{не json'
         @(Read-History $path).Count | Should -Be 0

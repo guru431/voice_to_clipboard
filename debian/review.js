@@ -10,11 +10,16 @@ async function api(path, method = 'GET', body) {
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(path, {method, headers, cache: 'no-store',
     body: body === undefined ? undefined : JSON.stringify(body)});
-  const data = await response.json();
+  let data;
+  try { data = await response.json(); }
+  catch {
+    if (response.ok) throw new Error(`Некорректный ответ сервера (HTTP ${response.status}): ожидается JSON.`);
+    data = {};
+  }
   if (!response.ok) {
-    const error = new Error(data.detail || data.error || `HTTP ${response.status}`);
+    const error = new Error(data?.detail || data?.error || `HTTP ${response.status}`);
     error.status = response.status;
-    error.detail = data.detail;
+    error.detail = data?.detail;
     throw error;
   }
   return data;

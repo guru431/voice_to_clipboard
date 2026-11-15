@@ -878,8 +878,6 @@ async def process(
     digest = hashlib.sha256(audio).hexdigest()
     # От поиска повтора до _new — ни одного await: параллельный повтор найдёт уже эту карточку.
     if prev := _find_retry(idempotency_key, digest, mode, targets):
-        if prev.audio_sha256 != digest:
-            raise HTTPException(409, "Idempotency-Key уже использован для другого аудио")
         if prev.key is None:
             prev.key = idempotency_key
             await _persist(prev)
