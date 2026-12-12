@@ -99,6 +99,8 @@ Describe 'Get-Dictation' {
         @{ name = 'пустое тело'; ctype = 'application/json'; body = ' '; status = 400 }
         @{ name = 'нет message'; ctype = 'application/json'; body = '{"foo":"x"}'; status = 400 }
         @{ name = 'message не строка'; ctype = 'application/json'; body = '{"message":5}'; status = 400 }
+        @{ name = 'message — одноэлементный массив'; ctype = 'application/json'; body = '{"message":["hello"]}'; status = 400 }
+        @{ name = 'text — одноэлементный массив'; ctype = 'application/json'; body = '{"text":["hello"]}'; status = 400 }
         @{ name = 'message пустой'; ctype = 'application/json'; body = '{"message":"  "}'; status = 400 }
         @{ name = 'массив'; ctype = 'application/json'; body = '["x"]'; status = 400 }
         @{ name = 'битый JSON'; ctype = 'application/json'; body = '{"message":'; status = 400 }
@@ -176,6 +178,50 @@ Describe 'Invoke-Dictation' {
         Mock Set-Clipboard { Write-Error 'busy' }
         $null = Invoke-Dictation @{ Text = 'не записана'; Seq = 30; Id = 'c' } $state
         @(Read-History $state.HistoryPath).text | Should -Be @('новая', 'старая')
+    }
+
+    It 'запоздалая диктовка сохраняется как непрочитанная даже при заполненной истории' {
+        Mock Set-Clipboard { }
+        Mock Show-Toast { }
+        $state.HistoryMax = 1
+        $null = Invoke-Dictation @{ Text = 'новая'; Seq = 20; Id = 'b' } $state
+        (Invoke-Dictation @{ Text = 'старая'; Seq = 10; Id = 'a' } $state).Body.reason | Should -Be 'stale'
+        $items = @(Read-History $state.HistoryPath)
+        $items.id | Should -Be @('b', 'a')
+        $items[1].unread | Should -BeTrue
+        Mock Save-History { throw 'disk full' }
+        $r = Invoke-Dictation @{ Text = 'ещё старше'; Seq = 5; Id = 'c' } $state
+        $r.Status | Should -Be 503
+        $r.Body.ok | Should -BeFalse
+        Should -Invoke Set-Clipboard -Times 1 -Exactly
+    }
+
+    It 'повтор POST после потери ответа сохраняет applied и не копирует и не уведомляет снова' {
+        Mock Set-Clipboard { }
+        Mock Show-Toast { }
+        $d = @{ Text = 'готово'; Seq = 20; Id = 'a' }
+        $null = Invoke-Dictation $d $state
+        (Invoke-Dictation $d $state).Body.applied | Should -BeTrue
+        (Read-History $state.HistoryPath).applied | Should -BeTrue
+        Should -Invoke Set-Clipboard -Times 1 -Exactly
+        Should -Invoke Show-Toast -Times 1 -Exactly
+    }
+
+    It 'тихий режим подтверждает только сохранённый текст и не трогает буфер и уведомления' {
+        Mock Set-Clipboard { }
+        Mock Show-Toast { }
+        Set-Quiet $state.HistoryPath $true
+        $r = Invoke-Dictation @{ Text = 'тихо'; Seq = 20; Id = 'a' } $state
+        $r.Status | Should -Be 200
+        $r.Body.reason | Should -Be 'history'
+        $r.Body.applied | Should -BeFalse
+        (Read-History $state.HistoryPath).unread | Should -BeTrue
+        Mock Save-History { throw 'disk full' }
+        (Invoke-Dictation @{ Text = 'сбой'; Seq = 21; Id = 'b' } $state).Status | Should -Be 503
+        Should -Invoke Set-Clipboard -Times 0
+        Should -Invoke Show-Toast -Times 0
+        Set-Quiet $state.HistoryPath $false
+        Test-Quiet $state.HistoryPath | Should -BeFalse
     }
 }
 
@@ -289,6 +335,16 @@ Describe 'Sync-Pending' {
         Should -Invoke Confirm-Pending -Times 0
     }
 
+    It 'после сбоя DELETE заново подтверждает записанное, не повторяя копирование и уведомление' {
+        Mock Confirm-Pending { throw 'request or response lost' }
+        Sync-Pending 'u' $null $state -AutoApply
+        Mock Confirm-Pending { }
+        Sync-Pending 'u' $null $state -AutoApply
+        Should -Invoke Confirm-Pending -Times 2 -Exactly
+        $copied.ToArray() | Should -Be @('свежая')
+        Should -Invoke Show-Toast -Times 1 -Exactly
+    }
+
     It 'настоящая ошибка замены файла не подтверждает очередь' {
         Add-History $state.HistoryPath @(@{ id = 'old'; seq = 1; text = 'old' }) 20
         $locked = [IO.File]::Open($state.HistoryPath, 'Open', 'Read', 'Read')
@@ -309,6 +365,30 @@ Describe 'Sync-Pending' {
         $saved = @(Read-History $state.HistoryPath).id
         foreach ($item in $pending) { $saved | Should -Contain $item.id }
         Should -Invoke Confirm-Pending -Times 1 -Exactly -ParameterFilter { $Ids.Count -eq 25 }
+    }
+
+    It 'GET → досылка → DELETE → POST сохраняет непрочитанное сверх лимита' {
+        $state.HistoryMax = 1
+        Add-History $state.HistoryPath @(@{ id = 'new'; seq = 999; text = 'new' }) 1
+        $script:pending = @([pscustomobject]@{ id = 'a'; seq = 100; age_s = 5; text = 'давняя' })
+        Mock Confirm-Pending { @{ acked = @() } | Out-Null }
+        Sync-Pending 'u' $null $state
+        $reply = Invoke-Dictation @{ Id = 'a'; Seq = 100; Text = 'давняя' } $state
+        $reply.Body.reason | Should -Be 'history'
+        $items = @(Read-History $state.HistoryPath)
+        $items.id | Should -Be @('new', 'a')
+        $items[1].unread | Should -BeTrue
+        Should -Invoke Set-Clipboard -Times 0
+        Should -Invoke Show-Toast -Times 1 -Exactly
+    }
+
+    It 'при тихом режиме стартовый импорт не делает исключения для самой свежей' {
+        Set-Quiet $state.HistoryPath $true
+        Sync-Pending 'u' $null $state -AutoApply
+        @(Read-History $state.HistoryPath).Count | Should -Be 2
+        Should -Invoke Confirm-Pending -Times 1 -Exactly
+        Should -Invoke Set-Clipboard -Times 0
+        Should -Invoke Show-Toast -Times 0
     }
 
     It 'не применяет: <name>' -TestCases @(
@@ -363,6 +443,15 @@ Describe 'Persisted clipboard order' {
         Sync-Pending 'u' $null $state -AutoApply
         (New-ListenerState $path 20).LastSeq | Should -Be 200
     }
+
+    It 'без серверного seq локальное время не поднимает границу после перезапуска' {
+        $state = New-ListenerState $path 20
+        $null = Invoke-Dictation @{ Text = 'server'; Seq = 100; Id = 'a' } $state
+        $null = Invoke-Dictation @{ Text = 'local'; Seq = $null } $state
+        $restarted = New-ListenerState $path 20
+        $restarted.LastSeq | Should -Be 100
+        (Invoke-Dictation @{ Text = 'next'; Seq = 101; Id = 'b' } $restarted).Body.applied | Should -BeTrue
+    }
 }
 
 Describe 'Confirm-Pending' {
@@ -397,34 +486,70 @@ Describe 'Invoke-Restore' {
     It 'выбранная диктовка — в буфер' {
         Add-History $path @(@{ id = 'a'; seq = 1; text = 'первая'; received = '2026-10-21T10:00:00' },
                             @{ id = 'b'; seq = 2; text = 'вторая'; received = '2026-10-21T10:05:00' }) 20
-        # Мок получает строки по одной в -InputObject, как настоящий Out-GridView из конвейера.
-        Mock Out-GridView { if ($InputObject.'Текст' -eq 'первая') { $InputObject } }
+        Mock Show-HistoryWindow { @{ Action = 'copy'; Item = $Items[1] } }
         Invoke-Restore $path
         Should -Invoke Set-Clipboard -Times 1 -Exactly -ParameterFilter { $Value -eq 'первая' }
     }
 
     It 'окно закрыто без выбора — буфер не трогается' {
         Add-History $path @(@{ id = 'a'; seq = 1; text = 'первая' }) 20
-        Mock Out-GridView { }
+        Mock Show-HistoryWindow { }
         Invoke-Restore $path
         Should -Invoke Set-Clipboard -Times 0
     }
 
     It 'сбой записи истории после копирования не прерывает уведомление' {
         Add-History $path @(@{ id = 'a'; seq = 1; text = 'первая'; unread = $true }) 20
-        Mock Out-GridView { $InputObject }
-        Mock Add-History { throw 'History is busy' }
+        Mock Show-HistoryWindow { @{ Action = 'copy'; Item = $Items[0] } }
+        Mock Save-History { throw 'History is busy' }
         { Invoke-Restore $path } | Should -Not -Throw
         Should -Invoke Set-Clipboard -Times 1 -Exactly -ParameterFilter { $Value -eq 'первая' }
         Should -Invoke Show-Toast -Times 1 -Exactly -ParameterFilter { $Title -eq 'В буфере обмена:' }
         @(Read-History $path)[0].unread | Should -BeTrue
     }
 
-    It 'истории нет — только уведомление' {
-        Mock Out-GridView { }
+    It 'пустая история позволяет открыть окно настройки тихого режима' {
+        Mock Show-HistoryWindow { }
         Invoke-Restore $path
-        Should -Invoke Out-GridView -Times 0
-        Should -Invoke Show-Toast -Times 1 -Exactly
+        Should -Invoke Show-HistoryWindow -Times 1 -Exactly -ParameterFilter { $Items.Count -eq 0 }
+        Should -Invoke Set-Clipboard -Times 0
+    }
+
+    It 'ручное восстановление поднимает только живую серверную границу и без понижения' {
+        Mock Get-Pending { @([pscustomobject]@{ id = 'a'; seq = 200; age_s = 5; text = 'manual' }) }
+        Mock Confirm-Pending { }
+        $running = New-ListenerState $path 20
+        Sync-Pending 'u' $null $running
+        $running.LastSeq | Should -Be 0
+        Mock Show-HistoryWindow { @{ Action = 'copy'; Item = $Items | Where-Object id -eq 'a' } }
+        Invoke-Restore $path
+        (Invoke-Dictation @{ Text = 'old'; Seq = 100; Id = 'b' } $running).Body.reason | Should -Be 'stale'
+        Mock Show-HistoryWindow { @{ Action = 'copy'; Item = $Items | Where-Object id -eq 'b' } }
+        Invoke-Restore $path
+        (New-ListenerState $path 20).LastSeq | Should -Be 200
+        Should -Invoke Set-Clipboard -Times 1 -Exactly -ParameterFilter { $Value -eq 'old' }
+    }
+
+    It 'отметка о прочтении не меняет буфер и порядок' {
+        Add-History $path @(@{ id = 'a'; seq = 200; serverSeq = 200; text = 'первая'; unread = $true }) 20
+        Mock Show-HistoryWindow { @{ Action = 'read'; Item = $Items[0] } }
+        Invoke-Restore $path
+        (Read-History $path).unread | Should -BeFalse
+        (New-ListenerState $path 20).LastSeq | Should -Be 0
+        Should -Invoke Set-Clipboard -Times 0
+        Should -Invoke Show-Toast -Times 0
+    }
+
+    It 'живая граница учитывает отметку применения, если запись .seq не удалась' {
+        $running = New-ListenerState $path 20
+        Add-History $path @(@{ id = 'a'; seq = 200; serverSeq = 200; text = 'first'; unread = $true }) 20
+        Mock Show-HistoryWindow { @{ Action = 'copy'; Item = $Items[0] } }
+        Mock Save-LastSeq { throw 'seq file locked' }
+        Invoke-Restore $path
+        Test-Path "$path.seq" | Should -BeFalse
+        (Read-History $path).applied | Should -BeTrue
+        (Invoke-Dictation @{ Text = 'old'; Seq = 100; Id = 'b' } $running).Body.reason | Should -Be 'stale'
+        Should -Invoke Set-Clipboard -Times 1 -Exactly
     }
 }
 
@@ -452,6 +577,7 @@ Describe 'Invoke-Request' {
         @{ name = 'без токена'; status = 401; req = { New-FakeRequest -Auth '' } }
         @{ name = 'больше предела'; status = 413; req = { New-FakeRequest -Body ('{"message":"' + ('x' * 2KB) + '"}') } }
         @{ name = 'не JSON'; status = 415; req = { New-FakeRequest -ContentType 'application/octet-stream' } }
+        @{ name = 'одноэлементный массив'; status = 400; req = { New-FakeRequest -Body '{"message":["hello"]}' } }
     ) {
         Invoke-Request (& $req) $resp $config $state
         $resp.StatusCode | Should -Be $status
@@ -474,5 +600,28 @@ Describe 'Invoke-Request' {
         $config.ExpectedAuth = $null
         Invoke-Request (New-FakeRequest -Auth '') $resp $config $state
         $resp.StatusCode | Should -Be 200
+    }
+}
+
+Describe 'Период опроса очереди' {
+    It 'непрерывные запросы не переносят срок опроса' {
+        $script:clock = @{ ElapsedMilliseconds = 0 }
+        $script:listener = [pscustomobject]@{ IsListening = $true }
+        $event = [pscustomobject]@{}
+        $event | Add-Member ScriptMethod WaitOne { param($timeout) $true }
+        $event | Add-Member ScriptMethod Close { }
+        $wait = [pscustomobject]@{ AsyncWaitHandle = $event }
+        $listener | Add-Member ScriptMethod BeginGetContext ({ param($callback, $state) $wait }.GetNewClosure())
+        $listener | Add-Member ScriptMethod EndGetContext { param($async) @{ Request = @{}; Response = @{} } }
+        Mock Invoke-Request {
+            $script:clock.ElapsedMilliseconds += 240000
+            if ($script:clock.ElapsedMilliseconds -eq 720000) { $script:listener.IsListening = $false }
+        }
+        Mock Sync-Pending { }
+
+        Invoke-ListenerLoop $listener @{} @{} 'u' 300000 $clock
+
+        Should -Invoke Invoke-Request -Times 3 -Exactly
+        Should -Invoke Sync-Pending -Times 1 -Exactly -ParameterFilter { -not $AutoApply }
     }
 }

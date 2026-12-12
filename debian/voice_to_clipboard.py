@@ -88,6 +88,7 @@ CLIPBOARD_AUTH = os.environ.get("CLIPBOARD_AUTH", "on")
 # Предел размера входящего аудио — защита от загрузки гигантского тела в память.
 MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", str(25 * 1024 * 1024)))  # 25 MiB
 MAX_REVISION_BYTES = 4 * 1024 * 1024
+MAX_CLIPBOARD_BYTES = 1024 * 1024  # Read-Body в Voice_to_Clipboard.ps1
 
 # Таймауты
 WHISPER_TIMEOUT = float(os.environ.get("WHISPER_TIMEOUT", "120"))
@@ -105,6 +106,7 @@ STATE_MAX = int(os.environ.get("STATE_MAX", "1000"))
 # Сколько слушатель на work может забрать диктовку, не дошедшую до буфера (work был выключен,
 # пользователь не вошёл): GET /vtc/clipboard/pending.
 PENDING_TTL = float(os.environ.get("PENDING_TTL", str(12 * 3600)))
+STATE_SWEEP_INTERVAL = 30.0
 
 # Повторы доставки: паузы между тремя попытками; Retry-After длиннее предела не ждём.
 RETRY_PAUSES = (2.0, 5.0)
@@ -146,8 +148,10 @@ class Dictation:
     targets: tuple[str, ...]
     audio_sha256: str = ""
     key: str | None = None  # Idempotency-Key клиента
-    source: str | None = None  # карточка, повторённая через /redo
+    source: str | None = None  # исходная карточка версии
     redo_edit: bool = False  # повтор с редактурой — отдельная операция от простой пересылки
+    operation: str | None = None
+    operation_digest: str | None = None
     raw: str | None = None
     text: str | None = None
     error: dict | None = None
@@ -156,6 +160,7 @@ class Dictation:
     delivery_text: str | None = None
     telegram_sent: int = 0
     telegram_uncertain: bool = False
+    telegram_layout: int = 0  # Старые карточки возобновляют отправку с исходными границами.
     resending: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     delivery_done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -166,6 +171,8 @@ class Dictation:
             "mode": self.mode, "to": list(self.targets), "source": self.source,
             "raw": self.raw, "text": self.text, "error": self.error,
             "timings": self.timings, "delivery": self.delivery,
+            "delivery_text": self.delivery_text,
+            "resend": {"targets": list(_resend_targets(self)), "uncertain": _resend_uncertain(self)},
             "telegram": {"sent": self.telegram_sent, "uncertain": self.telegram_uncertain},
         }
 
@@ -185,67 +192,163 @@ class DeliveryError(Exception):
 _history: OrderedDict[str, Dictation] = OrderedDict()
 _db: sqlite3.Connection | None = None
 _state_lock: asyncio.Lock
+_submission_lock: asyncio.Lock
+_last_seq = 0
 _deleted: set[str] = set()
 _stats: dict = {}
 
 
-def _payload(d: Dictation, done: bool | None = None) -> str:
-    data = {k: v for k, v in vars(d).items() if k not in ("done", "delivery_done", "resending")}
+def _payload(d: Dictation, done: bool | None = None, bound_key: str | None = None) -> str:
+    data = {k: v for k, v in vars(d).items() if k not in (
+        "done", "delivery_done", "resending", "operation", "operation_digest", "telegram_layout")}
     data.update(received=d.received.isoformat(), done=d.done.is_set() if done is None else done,
                 delivery_done=d.delivery_done.is_set())
+    if bound_key is not None:
+        data["key"] = bound_key
     return json.dumps(data, ensure_ascii=False)
 
 
-def _write_state(did: str | None, payload: str | None, deleted: set[str]) -> None:
+def _write_state(did: str | None, payload: str | None, deleted: set[str],
+                 metadata: tuple | None = None) -> None:
     with _db:
         _db.executemany("DELETE FROM dictations WHERE id = ?", [(did,) for did in deleted])
         if did is not None:
-            _db.execute("INSERT OR REPLACE INTO dictations VALUES (?, ?)", (did, payload))
+            _db.execute("INSERT INTO dictations VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                        (did, payload))
+        if metadata is not None:
+            seq, operation, digest, layout, sent, uncertain = metadata
+            _db.execute("UPDATE sequence SET last=? WHERE last < ?", (seq, seq))
+            _db.execute("INSERT INTO delivery_state VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                        (did, operation, digest, layout, sent, uncertain))
 
 
-async def _persist(d: Dictation | None = None, *, done: bool | None = None) -> None:
+async def _persist(d: Dictation | None = None, *, done: bool | None = None,
+                   bound_key: str | None = None) -> None:
     if _db is None:
         return
     async with _state_lock:
         deleted = set(_deleted)
+        if d is not None and d.id not in _history:
+            if bound_key is not None:
+                raise sqlite3.OperationalError("card expired before retry key was saved")
+            d = None  # Не вставлять обратно карточку, которую параллельно удалил _prune.
         if d is None and not deleted:
             return
-        write = asyncio.create_task(asyncio.to_thread(
-            _write_state, d.id if d else None, _payload(d, done) if d else None, deleted))
+        metadata = (d.seq, d.operation, d.operation_digest, d.telegram_layout,
+                    d.telegram_sent, d.telegram_uncertain) if d else None
+        payload = _payload(d, done, bound_key) if d else None
+
+        async def commit() -> None:
+            await asyncio.to_thread(_write_state, d.id if d else None, payload, deleted, metadata)
+            _deleted.difference_update(deleted)
+            if bound_key is not None:
+                d.key = bound_key
+
+        write = asyncio.create_task(commit())
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:
             # Не закрывать соединение и не пускать следующую транзакцию, пока поток пишет.
             await write
             raise
-        _deleted.difference_update(deleted)
+
+
+def _write_telegram_progress(did: str, sent: int, uncertain: bool) -> None:
+    with _db:
+        updated = _db.execute("UPDATE delivery_state SET sent=?, uncertain=? WHERE id=?", (sent, uncertain, did))
+        if updated.rowcount != 1:
+            raise sqlite3.OperationalError("Telegram progress has no committed delivery plan")
+
+
+async def _persist_telegram(d: Dictation, sent: int, uncertain: bool) -> None:
+    async def commit() -> None:
+        if _db is not None:
+            await asyncio.to_thread(_write_telegram_progress, d.id, sent, uncertain)
+        d.telegram_sent, d.telegram_uncertain = sent, uncertain
+
+    async with _state_lock:
+        write = asyncio.create_task(commit())
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
+
+
+def _validate_record(d: Dictation, did: str, done: bool, delivery_done: bool) -> None:
+    if d.id != did or type(d.seq) is not int or not 0 <= d.seq < 2**63 - 1 or d.mode not in MODES:
+        raise ValueError("invalid dictation identity, sequence or mode")
+    if type(done) is not bool or type(delivery_done) is not bool or not set(d.targets) <= set(TARGETS):
+        raise ValueError("invalid dictation state or targets")
+    for value in (d.raw, d.text, d.delivery_text, d.source, d.key, d.operation_digest):
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError("invalid dictation text or link")
+            value.encode("utf-8")
+    d.received.timestamp()  # Проверка диапазона системных часов для старых дат без зоны.
+    if d.operation not in (None, "redo", "revise") or not isinstance(d.audio_sha256, str):
+        raise ValueError("invalid dictation operation")
+    if not isinstance(d.delivery, dict) or any(t not in TARGETS or not isinstance(v, str)
+                                               for t, v in d.delivery.items()):
+        raise ValueError("invalid delivery state")
+    if d.error is not None and (not isinstance(d.error, dict) or
+            not isinstance(d.error.get("stage"), str) or not isinstance(d.error.get("detail"), str) or
+            type(d.error.get("status")) is not int or not 400 <= d.error["status"] < 600):
+        raise ValueError("invalid error state")
+    if (type(d.telegram_sent) is not int or d.telegram_sent < 0 or
+            type(d.telegram_uncertain) is not bool or d.telegram_layout not in (0, 1)):
+        raise ValueError("invalid Telegram progress")
 
 
 def _open_state() -> None:
-    global _db
+    global _db, _last_seq
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _db = sqlite3.connect(STATE_PATH, timeout=5, check_same_thread=False)
     try:
         os.chmod(STATE_PATH, 0o600)
-        _db.execute("CREATE TABLE IF NOT EXISTS dictations (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        _db.execute("PRAGMA foreign_keys = ON")
+        _db.executescript("""
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS dictations (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sequence (last INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS delivery_state (
+                id TEXT PRIMARY KEY REFERENCES dictations(id) ON DELETE CASCADE,
+                operation TEXT, digest TEXT, layout INTEGER NOT NULL,
+                sent INTEGER NOT NULL, uncertain INTEGER NOT NULL);
+            INSERT INTO sequence SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM sequence);
+            COMMIT;
+        """)
+        _last_seq = _db.execute("SELECT last FROM sequence").fetchone()[0]
         _history.clear()
         _deleted.clear()
-        for did, payload in _db.execute("SELECT id, data FROM dictations ORDER BY rowid"):
+        rows = _db.execute("""SELECT d.id, d.data, s.operation, s.digest, s.layout, s.sent, s.uncertain
+                              FROM dictations d LEFT JOIN delivery_state s ON d.id = s.id ORDER BY d.rowid""")
+        recovered = []
+        for did, payload, operation, digest, layout, sent, uncertain in rows:
             try:
                 data = json.loads(payload)
                 done, delivery_done = data.pop("done"), data.pop("delivery_done")
                 data["received"] = datetime.fromisoformat(data["received"])
+                if not isinstance(data["targets"], list):
+                    raise ValueError("invalid targets")
                 data["targets"] = tuple(data["targets"])
                 d = Dictation(**data)
-                if d.id != did or type(d.seq) is not int:
-                    raise ValueError("invalid identity or sequence")
+                if layout is not None:
+                    if uncertain not in (0, 1):
+                        raise ValueError("invalid Telegram uncertainty")
+                    d.operation, d.operation_digest = operation, digest
+                    d.telegram_layout, d.telegram_sent, d.telegram_uncertain = layout, sent, bool(uncertain)
+                _validate_record(d, did, done, delivery_done)
+                _last_seq = max(_last_seq, d.seq)
                 if not done:
                     d.error = {"stage": "interrupted", "status": 503,
                                "detail": "обработка прервана перезапуском; повторите то же аудио"}
-                if not delivery_done:
-                    d.delivery = {t: "uncertain: перезапуск во время доставки" if v == "pending" else v
-                                  for t, v in d.delivery.items()}
-            except (TypeError, ValueError, KeyError, AttributeError) as e:
+                pending = [t for t, status in d.delivery.items() if status == "pending"]
+                for target in pending:
+                    d.delivery[target] = "uncertain: перезапуск во время доставки"
+                if not done or not delivery_done or pending:
+                    recovered.append(d)
+            except (TypeError, ValueError, KeyError, AttributeError, OSError, OverflowError) as e:
                 # Не удалять и не перезаписывать: запись остаётся для восстановления
                 # совместимой версией. Содержимое диктовки не попадает в журнал ошибок.
                 log.error("state %s: incompatible record (%s); kept in database", did, type(e).__name__)
@@ -257,11 +360,17 @@ def _open_state() -> None:
         _history.clear()
         _history.update((d.id, d) for d in ordered)
         _prune()
-        for d in _history.values():
+        for d in recovered:
+            if d.id not in _history:
+                continue
             _write_state(d.id, _payload(d), _deleted)
             _deleted.clear()
         _write_state(None, None, _deleted)
         _deleted.clear()
+        with _db:
+            # Предыдущий релиз мог удалить карточку без каскада в вспомогательную таблицу.
+            _db.execute("DELETE FROM delivery_state WHERE id NOT IN (SELECT id FROM dictations)")
+            _db.execute("UPDATE sequence SET last=? WHERE last < ?", (_last_seq, _last_seq))
     except BaseException:
         _db.close()
         _db = None
@@ -294,7 +403,7 @@ def config_problems() -> list[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _state_lock
+    global _state_lock, _submission_lock
     if problems := config_problems():
         raise RuntimeError("; ".join(problems))
     if not LLM_API_KEY:
@@ -306,13 +415,17 @@ async def lifespan(app: FastAPI):
     # Один долгоживущий httpx клиент — переиспользует соединения к шлюзу
     # и api.telegram.org, экономит handshake на каждом запросе.
     _state_lock = asyncio.Lock()
+    _submission_lock = asyncio.Lock()
     await asyncio.to_thread(_open_state)
     try:
         async with httpx.AsyncClient() as client:
             app.state.http = client
+            sweep = asyncio.create_task(_sweep_state())
             try:
                 yield
             finally:
+                sweep.cancel()
+                await asyncio.gather(sweep, return_exceptions=True)
                 # Доставки дорабатывают на живом клиенте.
                 await _drain()
     finally:
@@ -359,15 +472,30 @@ def _remember(d: Dictation) -> None:
 
 
 def _prune() -> None:
-    edge = (time.time() - HISTORY_TTL) * 1e6
+    now = time.time()
+    edge = now - HISTORY_TTL
     completed = [d for d in _history.values() if d.done.is_set() and d.delivery_done.is_set()]
-    expired = {d.id for d in completed if d.seq < edge}
+    expired = {d.id for d in completed if d.received.timestamp() <= edge}
     ordinary = [d for d in completed if d.id not in expired and not (
-        d.text and _undelivered(d) and d.seq >= (time.time() - PENDING_TTL) * 1e6)]
+        d.text and _undelivered(d) and d.received.timestamp() > now - PENDING_TTL)]
     expired.update(d.id for d in ordinary[:max(0, len(ordinary) - HISTORY_MAX)])
     _deleted.update(expired)
     for did in expired:
         del _history[did]
+
+
+async def _sweep_state() -> None:
+    while True:
+        await asyncio.sleep(min(STATE_SWEEP_INTERVAL, max(0.01, HISTORY_TTL)))
+        _prune()
+        try:
+            await _persist()
+        except sqlite3.Error as e:
+            log.warning("state sweep: %s", type(e).__name__)
+
+
+def _can_replay(d: Dictation) -> bool:
+    return d.error is None or (d.error["stage"] == "llm" and not d.delivery_done.is_set())
 
 
 def _find_retry(key: str | None, digest: str, mode: str, targets: tuple[str, ...]) -> Dictation | None:
@@ -381,10 +509,11 @@ def _find_retry(key: str | None, digest: str, mode: str, targets: tuple[str, ...
             if d.key == key:
                 if d.audio_sha256 != digest:
                     raise HTTPException(409, "Idempotency-Key уже использован для другого аудио")
-                if not d.error:
+                if _can_replay(d):
                     return d
     for d in candidates:
-        if not d.error and (key is None or d.key is None) and d.audio_sha256 == digest and (d.mode, d.targets) == (mode, targets):
+        if (_can_replay(d) and (key is None or d.key is None) and d.audio_sha256 == digest
+                and (d.mode, d.targets) == (mode, targets)):
             return d
     return None
 
@@ -526,7 +655,7 @@ async def edit_text(raw: str, prompt: str, client: httpx.AsyncClient) -> str:
         raise ValueError(f"редактор не закончил ответ: finish_reason={finish}")
     if not isinstance(content, str) or not content.strip():
         raise ValueError("редактор вернул пустой ответ")
-    return content.strip()
+    return content
 
 
 async def run_stage(d: Dictation, stage: str, coro):
@@ -564,24 +693,78 @@ def _units(s: str) -> int:
 
 
 def split_message(text: str, limit: int) -> list[str]:
-    """Части не длиннее limit единиц UTF-16: режет по абзацу, строке, пробелу, иначе по живому."""
+    """Режет по границе символа, по возможности сохраняя абзацы и строки."""
+    if limit < 1:
+        raise ValueError("UTF-16 limit must be positive")
     parts = []
-    while _units(text) > limit:
-        units = cut = 0
-        for cut, ch in enumerate(text):
-            units += 2 if ord(ch) > 0xFFFF else 1
-            if units > limit:
+    start = 0
+    while start < len(text):
+        end, units = start, 0
+        while end < len(text):
+            ch = ord(text[end])
+            pair = (0xD800 <= ch <= 0xDBFF and end + 1 < len(text)
+                    and 0xDC00 <= ord(text[end + 1]) <= 0xDFFF)
+            width = 2 if pair or ch > 0xFFFF else 1
+            if units + width > limit:
+                if end == start:
+                    end += 2 if pair else 1
                 break
-        # +1: разделитель сразу за пределом тоже годится — в часть он не входит.
-        window = text[:cut + 1]
-        for sep in ("\n\n", "\n", " "):
-            if (i := window.rfind(sep)) > 0:
-                cut = i
+            units += width
+            end += 2 if pair else 1
+        if end < len(text):
+            window = text[start:end]
+            # Каждый шаг потребляет хотя бы половину окна. Разделитель остаётся
+            # с предыдущим текстом и не образует отдельное сообщение.
+            for sep in ("\n\n", "\n", " "):
+                at = window.rfind(sep, len(window) // 2)
+                if text.startswith(sep, end) and window.strip():
+                    break
+                if at >= 0 and window[:at].strip():
+                    end = start + at + len(sep)
+                    break
+            if text[end].isspace() and not text[end:end + limit].strip():
+                # Для следующего окна целиком из пробелов или переводов строки
+                # перенести последний символ, если в текущей части останется текст.
+                last = start + len(text[start:end].rstrip()) - 1
+                if (last > start and 0xDC00 <= ord(text[last]) <= 0xDFFF
+                        and 0xD800 <= ord(text[last - 1]) <= 0xDBFF):
+                    last -= 1
+                if last - start >= len(window) // 2 and text[start:last].strip():
+                    end = last
+        parts.append(text[start:end])
+        start = end
+    return parts
+
+
+def _split_legacy_message(text: str, limit: int) -> list[str]:
+    """Границы прежнего релиза для карточек с уже начатой отправкой."""
+    parts = []
+    start = 0
+    while start < len(text):
+        units, end = 0, start
+        while end < len(text):
+            width = 2 if ord(text[end]) > 0xFFFF else 1
+            if units + width > limit:
                 break
-        cut = max(cut, 1)  # символ шире предела — всё равно вперёд, а не по кругу
-        parts.append(text[:cut])
-        text = text[cut:]
-    return [p for p in (*parts, text) if p]
+            units += width
+            end += 1
+        if end < len(text):
+            for sep in ("\n\n", "\n", " "):
+                if (at := text.rfind(sep, start, end + 1)) > start:
+                    end = at
+                    break
+        end = max(end, start + 1)
+        parts.append(text[start:end])
+        start = end
+    return parts
+
+
+def _telegram_parts(text: str, legacy: bool) -> list[str]:
+    if legacy:
+        return _split_legacy_message(text, TG_LIMIT - 10)
+    if _units(text) <= TG_LIMIT:
+        return [text]
+    return split_message(text, TG_LIMIT - 10)
 
 
 def _retry_after(r: httpx.Response) -> float | None:
@@ -620,8 +803,8 @@ async def post_retrying(client: httpx.AsyncClient, url: str, *, retry_transport:
 async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | None = None) -> str | None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return "skipped: TG_BOT_TOKEN или TG_CHAT_ID не задан"
-    # Запас под номер части «(12/12) ».
-    parts = split_message(text, TG_LIMIT - 10)
+    # Запас под номер части «(123/123) ». Старые отправки продолжаются с теми же границами.
+    parts = await asyncio.to_thread(_telegram_parts, text, d is not None and d.telegram_layout == 0)
     for i, part in enumerate(parts, 1):
         if d is not None and i <= d.telegram_sent:
             continue
@@ -629,8 +812,7 @@ async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | Non
             part = f"({i}/{len(parts)}) {part}"
         if d is not None:
             # До отправки: авария между запросом и записью ответа имеет неизвестный исход.
-            d.telegram_uncertain = True
-            await _persist(d)
+            await _persist_telegram(d, d.telegram_sent, True)
         try:
             r = await post_retrying(
                 client, f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -639,10 +821,9 @@ async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | Non
             )
         except httpx.TransportError as e:
             raise DeliveryError(f"uncertain: часть {i}/{len(parts)}, ответ потерян") from e
-        if d is not None:
-            d.telegram_uncertain = r.status_code >= 500
-            await _persist(d)
         if not r.is_success:
+            if d is not None and r.status_code < 500:
+                await _persist_telegram(d, d.telegram_sent, False)
             # Следующие части не шлём: порядок важнее полноты.
             raise DeliveryError(f"часть {i}/{len(parts)}: HTTP {r.status_code} {r.text[:150]}")
         try:
@@ -650,27 +831,48 @@ async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | Non
         except (ValueError, AttributeError):
             accepted = False
         if not accepted:
-            if d is not None:
-                d.telegram_uncertain = True
-                await _persist(d)
             raise DeliveryError(f"uncertain: часть {i}/{len(parts)}, нет подтверждения Telegram")
         if d is not None:
-            d.telegram_sent = i
-            d.telegram_uncertain = False
-            await _persist(d)
+            await _persist_telegram(d, i, False)
     return None
 
 
+def _clipboard_payload(text: str, d: Dictation) -> bytes:
+    return json.dumps({"message": text, "seq": d.seq, "id": d.id},
+                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _clipboard_limit() -> str:
+    return f"текст с полями доставки превышает лимит буфера {MAX_CLIPBOARD_BYTES} байт"
+
+
 async def send_clipboard(text: str, d: Dictation, client: httpx.AsyncClient) -> str | None:
-    headers = {"Authorization": f"Bearer {CLIPBOARD_TOKEN}"} if CLIPBOARD_TOKEN else {}
+    body = _clipboard_payload(text, d)
+    if len(body) > MAX_CLIPBOARD_BYTES:
+        return f"over_limit: {_clipboard_limit()}"
+    headers = {"Content-Type": "application/json"}
+    if CLIPBOARD_TOKEN:
+        headers["Authorization"] = f"Bearer {CLIPBOARD_TOKEN}"
     # seq — порядок приёма: слушатель не даст поздно доставленной ранней диктовке затереть
     # более свежую и ответит applied=false.
-    r = await post_retrying(client, CLIPBOARD_URL, json={"message": text, "seq": d.seq, "id": d.id},
-                            headers=headers)
+    r = await post_retrying(client, CLIPBOARD_URL, content=body, headers=headers)
     if not r.is_success:
         raise DeliveryError(f"HTTP {r.status_code} {r.text[:150]}")
-    reply = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-    return "stale" if isinstance(reply, dict) and reply.get("applied") is False else None
+    media_type = r.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if r.status_code == 200 and media_type in ("", "text/plain") and r.content == b"OK":
+        return None  # подтверждение старого слушателя
+    try:
+        reply = r.json() if media_type == "application/json" else None
+    except ValueError:
+        reply = None
+    if isinstance(reply, dict) and reply.get("ok") is True:
+        if reply.get("applied") is True:
+            return None
+        if reply.get("applied") is False and reply.get("reason") == "stale":
+            return "stale"
+        if reply.get("applied") is False and reply.get("reason") == "history":
+            return "stored"
+    raise DeliveryError("нет подтверждения слушателя буфера")
 
 
 async def deliver(d: Dictation, text: str, client: httpx.AsyncClient,
@@ -695,7 +897,10 @@ async def deliver(d: Dictation, text: str, client: httpx.AsyncClient,
             await _persist(d)
 
     try:
-        await asyncio.gather(*(run(t) for t in TARGETS if t in targets))
+        outcomes = await asyncio.gather(*(run(t) for t in TARGETS if t in targets), return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                log.warning("%s delivery state: %s", d.id, type(outcome).__name__)
     finally:
         d.delivery_done.set()
         d.resending = False
@@ -713,20 +918,9 @@ async def _prepare_delivery(d: Dictation, text: str, targets: tuple[str, ...], *
             d.delivery[target] = "pending"
         elif not resume:
             d.delivery[target] = "skipped"
-    await _persist(d)
-
-
-async def _start_delivery(d: Dictation, text: str, client: httpx.AsyncClient,
-                    targets: tuple[str, ...] | None = None) -> None:
-    targets = d.targets if targets is None else targets
-    try:
-        await _prepare_delivery(d, text, targets)
-    except BaseException:
-        for target in targets:
-            d.delivery[target] = "cancelled"
+    if not targets:
         d.delivery_done.set()
-        raise
-    _fire(deliver(d, text, client, targets), name=f"deliver {d.id}")
+    await _persist(d, done=True)
 
 
 def _internal_error(d: Dictation, error: Exception) -> None:
@@ -736,34 +930,47 @@ def _internal_error(d: Dictation, error: Exception) -> None:
     log.error("%s internal: %s", d.id, type(error).__name__)
 
 
-async def _finish(d: Dictation) -> None:
+async def _finish(d: Dictation, client: httpx.AsyncClient, text: str | None = None,
+                  targets: tuple[str, ...] = ()) -> None:
     if d.text is None and d.error is None:
         _internal_error(d, RuntimeError("processing interrupted"))
-    if not d.delivery:
-        d.delivery_done.set()
     try:
-        await _persist(d, done=True)
+        if text is None:
+            d.delivery_done.set()
+            await _persist(d, done=True)
+        else:
+            # Результат и весь план фиксируются до первого обращения к получателю.
+            await _prepare_delivery(d, text, targets)
+    except asyncio.CancelledError:
+        d.delivery_done.set()
+        for target in targets:
+            d.delivery[target] = "cancelled"
+        raise
     except Exception as e:
-        # Даже при недоступном диске клиент получает id и ошибку, а ожидающие повторы
-        # освобождаются. Сохранность в БД в этом случае гарантировать нельзя.
+        for target in targets:
+            d.delivery[target] = "failed: план доставки не сохранён"
+        d.delivery_done.set()
         _internal_error(d, e)
+    else:
+        if targets:
+            _fire(deliver(d, text, client, targets), name=f"deliver {d.id}")
+        elif text is not None:
+            for target in TARGETS:
+                _stats["delivery"][target]["skipped"] += 1
     finally:
         d.done.set()
 
 
 async def _ready_text(d: Dictation, text: str, client: httpx.AsyncClient) -> None:
     d.text = text
-    try:
-        await _start_delivery(d, text, client)
-    except Exception as e:
-        _internal_error(d, e)
-    finally:
-        await _finish(d)
+    await _finish(d, client, text, d.targets)
 
 
 async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = None,
                  mime: str = "") -> None:
     """Распознавание (если пришло аудио), редактура, запуск доставок; итог — в карточке."""
+    text = None
+    targets = ()
     try:
         await _persist(d)
         if audio is not None:
@@ -777,9 +984,10 @@ async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = 
             prompt = await asyncio.to_thread(load_prompt, d.mode)
         except (OSError, UnicodeError, ValueError) as e:  # промпт или словарь не раскатан или испорчен
             raise StageError("prompt", 500, "промпт не прочитан") from e
-        d.text = await run_stage(d, "llm", edit_text(d.raw, prompt, client))
+        edited = await run_stage(d, "llm", edit_text(d.raw, prompt, client))
+        d.text = edited if d.mode == "code" else edited.strip()
         log.info("%s llm: %d chars за %.1f с", d.id, len(d.text), d.timings["llm"])
-        await _start_delivery(d, d.text, client)
+        text, targets = d.text, d.targets
     except StageError as e:
         d.error = {"stage": e.stage, "status": e.status, "detail": e.detail}
         _stats["errors"][e.stage] += 1
@@ -787,16 +995,12 @@ async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = 
         if e.stage == "llm":
             # Распознанное не теряется: в Telegram и журнал — с пометкой, что текст без
             # правки; в буфер — нет, сырая речь не выдаётся за отредактированный текст.
-            note = f"⚠️ Редактор не ответил ({e.detail}) — текст без правки, id {d.id}:\n\n{d.raw}"
-            history = tuple(t for t in ("telegram", "journal") if t in d.targets)
-            try:
-                await _start_delivery(d, note, client, history)
-            except Exception as error:
-                _internal_error(d, error)
+            text = f"⚠️ Редактор не ответил ({e.detail}) — текст без правки, id {d.id}:\n\n{d.raw}"
+            targets = tuple(t for t in d.targets if t != "clipboard")
     except Exception as e:
         _internal_error(d, e)
     finally:
-        await _finish(d)
+        await _finish(d, client, text, targets)
 
 
 def _reply(d: Dictation) -> JSONResponse:
@@ -808,9 +1012,22 @@ def _reply(d: Dictation) -> JSONResponse:
     return JSONResponse({"ok": True, "id": d.id, "text": d.text, "mode": d.mode, "to": list(d.targets)})
 
 
-def _new(mode: str, targets: tuple[str, ...], **kw) -> Dictation:
-    d = Dictation(uuid.uuid4().hex[:12], time.time_ns() // 1000, datetime.now(), mode, targets, **kw)
+def _binding_error(d: Dictation, error: sqlite3.Error) -> JSONResponse:
+    log.error("%s Idempotency-Key: %s", d.id, type(error).__name__)
+    return JSONResponse({"ok": False, "id": d.id, "stage": "internal",
+                         "error": "не удалось сохранить ключ; повторите запрос"}, status_code=503)
+
+
+def _new(mode: str, targets: tuple[str, ...], *, clipboard_text: str | None = None, **kw) -> Dictation:
+    global _last_seq
+    seq = max(_last_seq + 1, time.time_ns() // 1000)
+    d = Dictation(uuid.uuid4().hex[:12], seq, datetime.fromtimestamp(time.time()).astimezone(), mode, targets,
+                  telegram_layout=1, **kw)
+    if clipboard_text is not None and "clipboard" in targets:
+        if len(_clipboard_payload(clipboard_text, d)) > MAX_CLIPBOARD_BYTES:
+            raise HTTPException(413, _clipboard_limit())
     _remember(d)
+    _last_seq = seq
     _stats["dictations"] += 1
     return d
 
@@ -823,14 +1040,69 @@ async def health() -> dict:
 
 @app.get("/vtc/stats")
 async def stats(_auth: None = Depends(check_token)) -> dict:
+    _prune()
+    await _persist()
+    now = time.time()
+    queue = _pending_cards(now)
     stages = {s: {"count": v["count"], "avg_s": round(v["total_s"] / v["count"], 2), "max_s": v["max_s"]}
               for s, v in _stats["stages"].items()}
     return {"since": _stats["since"], "dictations": _stats["dictations"], "errors": _stats["errors"],
-            "stages": stages, "delivery": _stats["delivery"]}
+            "stages": stages, "delivery": _stats["delivery"],
+            "storage": {"used": len(_history), "max": STATE_MAX,
+                        "fill_ratio": len(_history) / STATE_MAX if STATE_MAX > 0 else None},
+            "clipboard_queue": {"size": len(queue), "oldest_age_s": max(
+                (_age(d, now) for d in queue), default=None)}}
 
 
 def _undelivered(d: Dictation) -> bool:
-    return d.delivery.get("clipboard", "").startswith(("failed", "cancelled", "uncertain"))
+    return d.delivery.get("clipboard", "").startswith(("failed", "cancelled", "uncertain", "over_limit"))
+
+
+def _age(d: Dictation, now: float) -> int:
+    return max(0, round(now - d.received.timestamp()))
+
+
+def _pending_cards(now: float) -> list[Dictation]:
+    edge = now - PENDING_TTL
+    return [d for d in _history.values() if d.received.timestamp() > edge and d.text and _undelivered(d)]
+
+
+def _resend_targets(d: Dictation) -> tuple[str, ...]:
+    if not d.done.is_set() or not d.delivery_done.is_set():
+        return ()
+    return tuple(t for t in d.targets if d.delivery.get(t, "").startswith(("failed", "cancelled", "uncertain")))
+
+
+def _resend_uncertain(d: Dictation) -> bool:
+    targets = _resend_targets(d)
+    return ((d.telegram_uncertain and "telegram" in targets) or
+            any(d.delivery[t].startswith(("cancelled", "uncertain")) for t in targets))
+
+
+def _recent_state(d: Dictation) -> str:
+    if not d.done.is_set():
+        return "processing"
+    if not d.delivery_done.is_set():
+        return "pending"
+    if _resend_uncertain(d):
+        return "uncertain"
+    if (d.error or _resend_targets(d) or _undelivered(d)
+            or any(d.delivery.get(t, "").startswith("skipped") for t in d.targets)):
+        return "failed"
+    return "delivered" if d.targets else "draft"
+
+
+@app.get("/vtc/recent")
+async def recent(_auth: None = Depends(check_token)) -> JSONResponse:
+    _prune()
+    await _persist()
+    now = time.time()
+    items = [{"id": d.id, "source": d.source, "received": d.received.isoformat(timespec="seconds"),
+              "mode": d.mode, "state": _recent_state(d),
+              "expires_in_s": max(0, round(HISTORY_TTL - (now - d.received.timestamp())))
+              if d.done.is_set() and d.delivery_done.is_set() else None}
+             for d in reversed(_history.values())]
+    return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/vtc/clipboard/pending")
@@ -840,10 +1112,8 @@ async def clipboard_pending(_auth: None = Depends(check_clipboard_token)) -> dic
     Класть ли их в буфер, решает слушатель."""
     _prune()
     await _persist()
-    now, edge = time.time_ns() // 1000, (time.time() - PENDING_TTL) * 1e6
-    items = [{"id": d.id, "seq": d.seq, "age_s": round((now - d.seq) / 1e6), "text": d.text}
-             for d in sorted(_history.values(), key=lambda d: d.seq)
-             if d.seq >= edge and d.text and _undelivered(d)]
+    now = time.time()
+    items = [{"id": d.id, "seq": d.seq, "age_s": _age(d, now), "text": d.text} for d in _pending_cards(now)]
     if items:
         log.info("clipboard pending: слушателю отдано %s", ",".join(i["id"] for i in items))
     return {"items": items}
@@ -856,8 +1126,13 @@ async def clipboard_ack(ids: str, _auth: None = Depends(check_clipboard_token)) 
     acked = []
     for did in ids.split(","):
         if (d := _history.get(did)) and _undelivered(d):
+            previous = d.delivery["clipboard"]
             d.delivery["clipboard"] = "handed"
-            await _persist(d)
+            try:
+                await _persist(d)
+            except sqlite3.Error:
+                d.delivery["clipboard"] = previous
+                raise HTTPException(503, "не удалось сохранить подтверждение") from None
             acked.append(did)
     if acked:
         log.info("clipboard pending: слушатель взял %s", ",".join(acked))
@@ -876,26 +1151,35 @@ async def process(
     started = time.monotonic()
     audio, mime = await read_audio(request)
     digest = hashlib.sha256(audio).hexdigest()
-    # От поиска повтора до _new — ни одного await: параллельный повтор найдёт уже эту карточку.
-    if prev := _find_retry(idempotency_key, digest, mode, targets):
-        if prev.key is None:
-            prev.key = idempotency_key
-            await _persist(prev)
+    async with _submission_lock:
+        prev = _find_retry(idempotency_key, digest, mode, targets)
+        if prev is None:
+            d = _new(mode, targets, audio_sha256=digest, key=idempotency_key)
+        elif prev.key is None and idempotency_key is not None:
+            try:
+                await _persist(prev, bound_key=idempotency_key)
+            except sqlite3.Error as e:
+                return _binding_error(prev, e)
+    if prev is not None:
         log.info("%s повтор отправки — ответ прежней обработки", prev.id)
         await prev.done.wait()
-        return _reply(prev)
-    d = _new(mode, targets, audio_sha256=digest, key=idempotency_key)
+        response = _reply(prev)
+        response.headers["Idempotency-Replayed"] = "true"
+        return response
     d.timings["receive"] = round(time.monotonic() - started, 2)
     _count_stage("receive", d.timings["receive"])
     log.info("%s recv audio=%d bytes mime=%s mode=%s to=%s",
              d.id, len(audio), mime, mode, ",".join(targets) or "-")
     await handle(d, request.app.state.http, audio, mime)
-    return _reply(d)
+    response = _reply(d)
+    response.headers["Idempotency-Replayed"] = "false"
+    return response
 
 
-def _card(did: str) -> Dictation:
+async def _card(did: str) -> Dictation:
     _prune()
     if (d := _history.get(did)) is None:
+        await _persist()
         raise HTTPException(404, "нет такой диктовки (или истёк срок хранения)")
     return d
 
@@ -924,9 +1208,26 @@ async def review_style() -> FileResponse:
 
 @app.get("/vtc/{did}")
 async def card(did: str, _auth: None = Depends(check_token)) -> dict:
-    d = _card(did)
+    d = await _card(did)
     await _persist()
     return d.card()
+
+
+def _find_operation(operation: str, key: str | None, digest: str) -> Dictation | None:
+    if key is None:
+        return None
+    _prune()
+    for d in reversed(_history.values()):
+        if d.operation == operation and d.key == key:
+            if d.operation_digest != digest:
+                raise HTTPException(409, "Idempotency-Key уже использован для другой версии")
+            if not d.done.is_set() or not d.error or d.error["stage"] not in ("interrupted", "internal"):
+                return d
+    return None
+
+
+def _operation_digest(*values) -> str:
+    return hashlib.sha256(json.dumps(values, ensure_ascii=True).encode()).hexdigest()
 
 
 @app.post("/vtc/{did}/redo")
@@ -937,25 +1238,33 @@ async def redo(
     to: str | None = None,
     edit: bool = False,
     _auth: None = Depends(check_token),
+    idempotency_key: Annotated[str | None, Header()] = None,
 ) -> JSONResponse:
     """Повтор без аудио: прежний текст — в выбранные назначения; с edit=1 или другим
     режимом — сначала заново через редактор."""
-    src = _card(did)
+    digest = _operation_digest(did, mode, to, edit) if idempotency_key is not None else None
+    if prev := _find_operation("redo", idempotency_key, digest):
+        await prev.done.wait()
+        return _reply(prev)
+    src = await _card(did)
     if not src.done.is_set():
         raise HTTPException(409, "диктовка ещё обрабатывается")
-    if not src.raw:
-        raise HTTPException(409, "у диктовки нет распознанного текста")
     mode = mode or src.mode
     targets = parse_options(mode, to, src.targets)
     needs_edit = edit or mode != src.mode or not src.text
+    if needs_edit and not src.raw:
+        raise HTTPException(409, "у диктовки нет распознанного текста")
     # Без await до _new: повтор видит эту же операцию и во время редактуры, и до конца
     # доставки. После доставки пользователь может намеренно переслать текст снова.
     for prev in reversed(_history.values()):
-        if (prev.source == src.id and (prev.mode, prev.targets, prev.redo_edit) == (mode, targets, needs_edit)
-                and not prev.error and not prev.delivery_done.is_set()):
+        if (idempotency_key is None and prev.operation == "redo" and prev.key is None and prev.source == src.id
+                and (prev.mode, prev.targets, prev.redo_edit) == (mode, targets, needs_edit)
+                and not prev.delivery_done.is_set()):
             await prev.done.wait()
             return _reply(prev)
-    d = _new(mode, targets, source=src.id, raw=src.raw, redo_edit=needs_edit)
+    d = _new(mode, targets, source=src.id, raw=src.raw, redo_edit=needs_edit,
+             operation="redo", key=idempotency_key, operation_digest=digest,
+             clipboard_text=src.text if not needs_edit else None)
     log.info("%s redo %s mode=%s to=%s edit=%s", d.id, src.id, mode, ",".join(targets) or "-", edit)
     client = request.app.state.http
     if needs_edit:
@@ -987,17 +1296,23 @@ async def read_revision(request: Request) -> Revision:
 
 @app.post("/vtc/{did}/revise")
 async def revise(did: str, request: Request, to: str = "", _auth: None = Depends(check_token),
-                 revision: Revision = Depends(read_revision)) -> JSONResponse:
-    src = _card(did)
-    if not src.done.is_set():
-        raise HTTPException(409, "диктовка ещё обрабатывается")
+                 revision: Revision = Depends(read_revision),
+                 idempotency_key: Annotated[str | None, Header()] = None) -> JSONResponse:
     if (revision.raw is None) == (revision.text is None):
         raise HTTPException(400, "задайте ровно одно поле: raw или text")
     value = revision.raw if revision.raw is not None else revision.text
     if not value.strip():
         raise HTTPException(400, "исправленный текст пуст")
+    digest = _operation_digest(did, to, revision.raw, revision.text) if idempotency_key is not None else None
+    if prev := _find_operation("revise", idempotency_key, digest):
+        await prev.done.wait()
+        return _reply(prev)
+    src = await _card(did)
+    if not src.done.is_set():
+        raise HTTPException(409, "диктовка ещё обрабатывается")
     targets = parse_options(src.mode, to)
-    d = _new(src.mode, targets, source=src.id,
+    d = _new(src.mode, targets, source=src.id, operation="revise", key=idempotency_key,
+             operation_digest=digest, clipboard_text=revision.text,
              raw=revision.raw if revision.raw is not None else src.raw)
     if revision.raw is not None:
         await handle(d, request.app.state.http)
@@ -1009,28 +1324,31 @@ async def revise(did: str, request: Request, to: str = "", _auth: None = Depends
 @app.post("/vtc/{did}/resend")
 async def resend(did: str, request: Request, confirm_uncertain: bool = False,
                  _auth: None = Depends(check_token)) -> dict:
-    d = _card(did)
+    d = await _card(did)
     if d.resending:
         return d.card()
     if not d.done.is_set() or not d.delivery_done.is_set():
         raise HTTPException(409, "обработка или доставка ещё выполняется")
-    targets = tuple(t for t in d.targets if d.delivery.get(t, "").startswith(
-        ("failed", "cancelled", "uncertain")))
+    targets = _resend_targets(d)
     if not targets:
         return d.card()
     if not d.delivery_text:
         raise HTTPException(409, "нет готового текста доставки")
-    if (d.telegram_uncertain and "telegram" in targets or
-            any(d.delivery[t].startswith(("cancelled", "uncertain")) for t in targets)) and not confirm_uncertain:
+    if _resend_uncertain(d) and not confirm_uncertain:
         raise HTTPException(409, "исход прошлой доставки неизвестен; возможны дубли, confirm_uncertain=1")
     d.resending = True
+    previous = dict(d.delivery)
     try:
         await _prepare_delivery(d, d.delivery_text, targets, resume=True)
-    except BaseException:
+    except sqlite3.Error:
         d.resending = False
         d.delivery_done.set()
-        for target in targets:
-            d.delivery[target] = "cancelled"
+        d.delivery = previous
+        raise HTTPException(503, "не удалось сохранить план доставки") from None
+    except asyncio.CancelledError:
+        d.resending = False
+        d.delivery_done.set()
+        d.delivery = previous
         raise
     _fire(deliver(d, d.delivery_text, request.app.state.http, targets, resume=True), name=f"resend {d.id}")
     return d.card()

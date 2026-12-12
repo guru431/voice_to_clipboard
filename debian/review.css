@@ -5,11 +5,16 @@ main { max-width: 1100px; margin: auto; padding: 20px; }
 h1 { font-size: 1.5rem; }
 label { display: block; }
 input:not([type=checkbox]), textarea { display: block; width: 100%; padding: 8px; margin-bottom: 12px; font: inherit; }
+select { display: block; max-width: 100%; margin: 4px 0 12px; font: inherit; }
 textarea { resize: vertical; }
 button { padding: 10px 14px; margin: 4px 4px 8px 0; font: inherit; cursor: pointer; }
+button:disabled { cursor: default; }
 fieldset { margin: 16px 0; }
 fieldset label { display: inline-block; margin-right: 16px; }
+details { border-block: 1px solid GrayText; margin: 12px 0; padding: 10px 0; }
+summary { cursor: pointer; }
 .texts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.texts > label { min-width: 0; }
+.texts > * { min-width: 0; }
 pre, #status { white-space: pre-wrap; overflow-wrap: anywhere; }
+#difference pre, #resend-text { max-height: 16rem; overflow: auto; }
 @media (max-width: 650px) { .texts { grid-template-columns: 1fr; } }

@@ -13,16 +13,60 @@
   <form id="open">
     <label>Токен доступа <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
     <label>Номер диктовки <input id="did" required pattern="[a-f0-9]{12}" autocomplete="off" spellcheck="false"></label>
-    <button>Открыть</button>
+    <button id="open-card">Открыть</button>
   </form>
-  <p>Для предварительной проверки отправляйте аудио с <code>to=</code>. Текст не уйдёт в назначения до вашего выбора.</p>
+  <p>Для предварительной проверки отправляйте аудио с <code>to=</code>.</p>
+  <details id="recent">
+    <summary>Недавние диктовки и очередь</summary>
+    <p id="recent-status" role="status"></p>
+    <button id="recent-load" type="button">Обновить список</button>
+    <label>Фильтр
+      <select id="recent-filter">
+        <option value="">Все</option>
+        <option value="draft">Черновики</option>
+        <option value="failed">Сбои</option>
+        <option value="uncertain">Исход неизвестен</option>
+      </select>
+    </label>
+    <label>Диктовка <select id="recent-card"></select></label>
+  </details>
   <section id="editor" hidden>
+    <p>Открыта диктовка <code id="active-id"></code></p>
+    <label id="versions-label" hidden>Версии <select id="versions"></select></label>
     <div class="texts">
       <label>Распознанный текст<textarea id="raw" rows="16" maxlength="1048576"></textarea></label>
       <label>Готовый текст<textarea id="text" rows="16" maxlength="1048576"></textarea></label>
     </div>
     <button id="rewrite" type="button">Исправить распознавание и обработать</button>
     <button id="save" type="button">Сохранить готовый текст</button>
+    <details id="comparison">
+      <summary>Сравнить формулировки</summary>
+      <label>Сравнить готовый текст с
+        <select id="baseline">
+          <option value="raw">распознанным текстом</option>
+          <option id="alternate-option" value="alternate" hidden>другим вариантом</option>
+        </select>
+      </label>
+      <label>Режим другого варианта
+        <select id="alternate-mode">
+          <option value="proof">Вычитка</option>
+          <option value="message">Сообщение</option>
+          <option value="code">Код</option>
+          <option value="verbatim">Дословно</option>
+        </select>
+      </label>
+      <button id="alternate" type="button">Получить вариант для сравнения</button>
+      <p id="difference-status" role="status"></p>
+      <div id="difference" hidden>
+        <div class="texts">
+          <div><strong>Фрагмент для сравнения</strong><pre id="before"></pre></div>
+          <div><strong>Готовый текст</strong><pre id="after"></pre></div>
+        </div>
+        <button id="previous-difference" type="button">Предыдущее отличие</button>
+        <button id="next-difference" type="button">Следующее отличие</button>
+        <button id="restore-fragment" type="button">Вернуть фрагмент в готовый текст</button>
+      </div>
+    </details>
     <fieldset>
       <legend>Куда отправить проверенный текст</legend>
       <label><input type="checkbox" name="target" value="clipboard" checked> Буфер обмена</label>
@@ -30,9 +74,16 @@
       <label><input type="checkbox" name="target" value="journal"> Журнал</label>
     </fieldset>
     <button id="send" type="button">Отправить готовый текст</button>
-    <button id="resend" type="button">Дослать недоставленное</button>
     <button id="refresh" type="button">Обновить статус</button>
+    <p id="stage-error" hidden></p>
     <pre id="delivery" aria-label="Статус доставки"></pre>
+    <details id="resend-details" hidden>
+      <summary>Дослать сохранённое сообщение</summary>
+      <p id="resend-targets"></p>
+      <p>Досылка использует сохранённое сообщение. Чтобы отправить правки, выберите «Отправить готовый текст».</p>
+      <pre id="resend-text"></pre>
+      <button id="resend" type="button">Дослать сохранённый текст</button>
+    </details>
   </section>
   <p id="status" role="status" aria-live="polite"></p>
 </main>

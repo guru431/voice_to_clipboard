@@ -24,6 +24,15 @@ import voice_to_clipboard as vtc
 @pytest.fixture(autouse=True)
 def config(monkeypatch, tmp_path):
     monkeypatch.setattr(vtc, "STATE_PATH", tmp_path / "state.sqlite3", raising=False)
+    open_state = vtc._open_state
+
+    def open_test_state():
+        open_state()
+        # Эти тесты моделируют ошибки записи и перезапуск процесса. ОС и диск остаются
+        # доступными, поэтому принудительная синхронизация кэша с диском не нужна.
+        vtc._db.execute("PRAGMA synchronous = OFF")
+
+    monkeypatch.setattr(vtc, "_open_state", open_test_state)
     for mode in vtc.MODES:
         name = "prompt.md" if mode == "proof" else f"prompt-{mode}.md"
         (tmp_path / name).write_text(f"промпт {mode}", encoding="utf-8")
@@ -328,7 +337,7 @@ def test_missing_prompt_is_stage_error(live, upstream):
 def test_shutdown_waits_for_deliveries(monkeypatch, upstream):
     async def slow_clip(req):
         await asyncio.sleep(0.2)
-        return httpx.Response(200, json={"applied": True})
+        return httpx.Response(200, json={"ok": True, "applied": True})
 
     upstream.clip = slow_clip
     real = httpx.AsyncClient
@@ -381,15 +390,24 @@ def test_seq_follows_receipt_not_completion(live, upstream):
 
 @pytest.mark.parametrize("reply, status", [
     (httpx.Response(200, json={"ok": True, "applied": False, "reason": "stale"}), "stale"),
+    (httpx.Response(200, json={"ok": True, "applied": False, "reason": "history"}), "stored"),
     (httpx.Response(200, text="OK"), "ok"),  # слушатель до 2026-10-21
     (httpx.Response(503, json={"ok": False, "error": "clipboard busy"}), "failed"),
     (httpx.Response(401, text="unauthorized"), "failed"),
-], ids=["stale", "old-listener", "busy", "unauthorized"])
+    (httpx.Response(204), "failed"),
+    (httpx.Response(200, text="<html>OK</html>"), "failed"),
+    (httpx.Response(200, json={"ok": False, "applied": False, "reason": "stale"}), "failed"),
+    (httpx.Response(200, json={"ok": True, "applied": 1}), "failed"),
+    (httpx.Response(200, json={"ok": True, "applied": False}), "failed"),
+], ids=["stale", "stored", "old-listener", "busy", "unauthorized", "no-content", "html",
+        "not-ok", "non-boolean", "no-reason"])
 def test_clipboard_reply_status(live, upstream, reply, status):
     upstream.clip = lambda req: reply
     did = post_audio(live).json()["id"]
     settle(live)
     assert vtc._history[did].delivery["clipboard"].split(":")[0] == status
+    queued = live.get("/vtc/clipboard/pending").json()["items"]
+    assert [item["id"] for item in queued] == ([did] if status == "failed" else [])
     # 5xx повторяется до трёх попыток, 401 — нет.
     assert upstream.count("clip") == (3 if reply.status_code == 503 else 1)
 
@@ -421,6 +439,17 @@ def test_split_counts_utf16_units():
     assert vtc.split_message("один два три", 8) == ["один два", " три"]
     assert vtc.split_message("коротко", 10) == ["коротко"]
     assert vtc.split_message("😀😀", 1) == ["😀", "😀"]
+    assert vtc.split_message("ab\ud83d\ude00c", 3) == ["ab", "\ud83d\ude00c"]
+
+
+def test_telegram_chunks_keep_blank_lines_and_use_full_single_message_limit():
+    single = "x" * (vtc.TG_LIMIT - 1)
+    assert vtc._telegram_parts(single, legacy=False) == [single]
+    for text in ("foo\n\n" + "a " * 5000, "x" * (vtc.TG_LIMIT - 10) + "\n" * 20):
+        parts = vtc._telegram_parts(text, legacy=False)
+        assert "".join(parts) == text
+        assert all(part.strip() and vtc._units(f"({i}/{len(parts)}) {part}") <= vtc.TG_LIMIT
+                   for i, part in enumerate(parts, 1))
 
 
 def test_telegram_retries_429_not_401(live, upstream):
@@ -837,7 +866,7 @@ def test_interrupted_state_is_recoverable(live):
     assert live.post(f"/vtc/{did}/resend").status_code == 409
 
 
-@pytest.mark.parametrize("incompatible", ["extra", "missing", "json", "date", "seq"])
+@pytest.mark.parametrize("incompatible", ["extra", "missing", "json", "date", "seq", "delivery"])
 def test_incompatible_state_does_not_block_pending_cards(monkeypatch, upstream, caplog, incompatible):
     monkeypatch.setattr(vtc.time, "time_ns", lambda: 1_800_000_000_000_000_000)
     monkeypatch.setattr(vtc.time, "time", lambda: 1_800_000_000.0)
@@ -859,6 +888,8 @@ def test_incompatible_state_does_not_block_pending_cards(monkeypatch, upstream, 
             data["received"] = "invalid"
         elif incompatible == "seq":
             data["seq"] = "invalid"
+        elif incompatible == "delivery":
+            data["delivery"]["clipboard"] = None
         payload = "invalid JSON" if incompatible == "json" else json.dumps(data)
         db.execute("INSERT INTO dictations VALUES (?, ?)", ("incompatible", payload))
     for _ in range(2):
@@ -875,14 +906,14 @@ def test_incompatible_state_does_not_block_pending_cards(monkeypatch, upstream, 
 def test_internal_failure_returns_card_and_allows_retry(live, upstream, monkeypatch, point):
     original = vtc._write_state
 
-    def fail(did, payload, deleted):
+    def fail(did, payload, deleted, metadata=None):
         data = json.loads(payload) if payload else {}
         if (point == "initial" or
                 point == "asr" and data.get("raw") and not data.get("text") or
                 point in ("delivery", "fallback") and "pending" in data.get("delivery", {}).values() or
                 point == "final" and data.get("done")):
             raise sqlite3.OperationalError("private storage details")
-        return original(did, payload, deleted)
+        return original(did, payload, deleted, metadata)
 
     monkeypatch.setattr(vtc, "_write_state", fail)
     if point == "fallback":
@@ -899,6 +930,8 @@ def test_internal_failure_returns_card_and_allows_retry(live, upstream, monkeypa
     assert vtc._history[body["id"]].done.is_set()
     monkeypatch.setattr(vtc, "_write_state", original)
     settle(live)
+    assert upstream.count("clip") == upstream.count("tg") == 0
+    assert not vtc.NOTES_FILE.exists()
     upstream.llm = lambda req: httpx.Response(200, json=llm_reply("готовый текст"))
     retry = post_audio(live, headers=headers)
     assert retry.status_code == 200
@@ -1055,3 +1088,331 @@ def test_new_actions_require_auth_and_review_shell_has_no_data(live, monkeypatch
     assert shell.headers["cache-control"] == "no-store"
     assert live.get(f"/vtc/{did}/review").status_code == 200
     assert live.get("/vtc/review.js").status_code == live.get("/vtc/review.css").status_code == 200
+
+
+def test_result_is_committed_before_any_delivery(live, upstream, monkeypatch):
+    original = vtc._write_state
+    failed = False
+
+    def fail_first_commit(did, payload, deleted, *metadata):
+        nonlocal failed
+        if payload and json.loads(payload)["done"] and not failed:
+            failed = True
+            raise sqlite3.OperationalError("one failed commit")
+        return original(did, payload, deleted, *metadata)
+
+    monkeypatch.setattr(vtc, "_write_state", fail_first_commit)
+    headers = {"Idempotency-Key": "retry-finalization"}
+    first = post_audio(live, headers=headers)
+    assert first.status_code == 500 and failed
+    settle(live)
+    assert upstream.count("tg") == upstream.count("clip") == 0
+    assert not vtc.NOTES_FILE.exists()
+    live.portal.call(_reopen_state)
+    second = post_audio(live, headers=headers)
+    assert second.status_code == 200 and second.json()["id"] != first.json()["id"]
+    settle(live)
+    assert upstream.count("tg") == upstream.count("clip") == 1
+    assert vtc.NOTES_FILE.read_text(encoding="utf-8").count("готовый текст") == 1
+
+
+async def _reopen_state():
+    vtc._close_state()
+    vtc._open_state()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_unsaved_telegram_confirmation_requires_consent(live, upstream, monkeypatch, restart):
+    original = vtc._write_telegram_progress
+
+    def fail_confirmation(did, sent, uncertain):
+        if sent and upstream.count("tg") == 1:
+            raise sqlite3.OperationalError("lost confirmation commit")
+        original(did, sent, uncertain)
+
+    monkeypatch.setattr(vtc, "_write_telegram_progress", fail_confirmation)
+    did = post_audio(live, path="/vtc?to=telegram").json()["id"]
+    settle(live)
+    if restart:
+        live.portal.call(_reopen_state)
+    assert live.get(f"/vtc/{did}").json()["telegram"] == {"sent": 0, "uncertain": True}
+    assert live.post(f"/vtc/{did}/resend").status_code == 409
+    assert upstream.count("tg") == 1
+    assert live.post(f"/vtc/{did}/resend?confirm_uncertain=1").status_code == 200
+    settle(live)
+    assert upstream.count("tg") == 2
+    assert live.get(f"/vtc/{did}").json()["telegram"] == {"sent": 1, "uncertain": False}
+
+
+def test_telegram_progress_does_not_rewrite_card_for_each_part(live, upstream, monkeypatch):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    monkeypatch.setattr(vtc, "TG_LIMIT", 40)
+    original = vtc._payload
+    card_writes = []
+
+    def count_bytes(*args):
+        payload = original(*args)
+        card_writes.append(len(payload.encode("utf-8")))
+        return payload
+
+    monkeypatch.setattr(vtc, "_payload", count_bytes)
+    response = live.post(f"/vtc/{source}/revise?to=telegram", json={"text": "а" * 400})
+    settle(live)
+    sent = upstream.count("tg")
+    assert sent == 14 and len(card_writes) == 3
+    with closing(sqlite3.connect(vtc.STATE_PATH)) as db:
+        assert db.execute("SELECT sent, uncertain FROM delivery_state WHERE id=?",
+                          (response.json()["id"],)).fetchone() == (sent, 0)
+
+
+def test_existing_telegram_card_resumes_legacy_chunk_boundaries(live, upstream, monkeypatch):
+    monkeypatch.setattr(vtc, "TG_LIMIT", 30)
+    monkeypatch.setattr(vtc.time, "time", lambda: 1_800_000_000.0)
+    text = "foo\n\n" + "a " * 24
+    did = "legacy"
+    legacy = vtc.Dictation(did, 1_800_000_000_000_000, vtc.datetime.fromtimestamp(vtc.time.time()),
+                           "proof", ("telegram",),
+                           text=text, delivery_text=text, telegram_sent=1,
+                           delivery={"clipboard": "skipped", "telegram": "failed", "journal": "skipped"})
+    legacy.done.set()
+    legacy.delivery_done.set()
+    with closing(sqlite3.connect(vtc.STATE_PATH)) as db, db:
+        db.execute("INSERT INTO dictations VALUES (?, ?)", (did, vtc._payload(legacy)))
+    live.portal.call(_reopen_state)
+    assert live.post(f"/vtc/{did}/resend").status_code == 200
+    settle(live)
+    messages = [m["text"] for m in upstream.sent("tg")]
+    assert messages[0].startswith("(2/") and messages[0].split(" ", 1)[1] == "\n"
+    assert "".join(m.split(" ", 1)[1] for m in messages) == text[len("foo"):]
+
+
+def test_channel_persistence_failure_does_not_finish_pending_sibling(live, upstream, monkeypatch):
+    hit = threading.Event()
+    release = threading.Event()
+    original = vtc._write_state
+    failed = False
+
+    async def delayed_clipboard(_req):
+        await asyncio.to_thread(release.wait, 2)
+        return httpx.Response(200, json={"ok": True, "applied": True})
+
+    def fail_telegram_status(did, payload, deleted, metadata=None):
+        nonlocal failed
+        if payload and json.loads(payload)["delivery"].get("telegram") == "ok" and not failed:
+            failed = True
+            hit.set()
+            raise sqlite3.OperationalError("one failed channel write")
+        return original(did, payload, deleted, metadata)
+
+    upstream.clip = delayed_clipboard
+    monkeypatch.setattr(vtc, "_write_state", fail_telegram_status)
+    did = post_audio(live, path="/vtc?to=clipboard,telegram").json()["id"]
+    try:
+        assert hit.wait(2)
+        assert live.get(f"/vtc/{did}").json()["delivery"]["clipboard"] == "pending"
+        assert live.post(f"/vtc/{did}/resend").status_code == 409
+    finally:
+        release.set()
+    settle(live)
+    live.portal.call(_reopen_state)
+    assert live.get(f"/vtc/{did}").json()["delivery"] == {
+        "clipboard": "ok", "telegram": "ok", "journal": "skipped"}
+
+
+def test_recovery_normalizes_pending_even_with_done_flag(live, upstream):
+    upstream.clip = lambda _req: httpx.Response(503)
+    did = post_audio(live, path="/vtc?to=clipboard").json()["id"]
+    settle(live)
+    with closing(sqlite3.connect(vtc.STATE_PATH)) as db, db:
+        row = json.loads(db.execute("SELECT data FROM dictations WHERE id=?", (did,)).fetchone()[0])
+        assert row["delivery_done"]
+        row["delivery"]["clipboard"] = "pending"
+        db.execute("UPDATE dictations SET data=? WHERE id=?", (json.dumps(row), did))
+    for _ in range(2):
+        live.portal.call(_reopen_state)
+        assert live.get("/vtc/clipboard/pending").json()["items"][0]["id"] == did
+        assert live.post(f"/vtc/{did}/resend").status_code == 409
+
+
+def test_failed_retry_key_binding_can_be_committed_on_retry(live, upstream, monkeypatch):
+    first = post_audio(live, path="/vtc?to=")
+    assert first.headers["Idempotency-Replayed"] == "false"
+    did = first.json()["id"]
+    original = vtc._write_state
+    fail = True
+
+    def fail_binding(card_id, payload, deleted, metadata=None):
+        if fail and payload and json.loads(payload)["key"]:
+            raise sqlite3.OperationalError("could not bind")
+        return original(card_id, payload, deleted, metadata)
+
+    monkeypatch.setattr(vtc, "_write_state", fail_binding)
+    headers = {"Idempotency-Key": "new-binding"}
+    refused = post_audio(live, path="/vtc?to=", headers=headers)
+    assert refused.status_code == 503 and refused.json()["id"] == did
+    fail = False
+    retry = post_audio(live, path="/vtc?to=", headers=headers)
+    assert retry.json()["id"] == did and retry.headers["Idempotency-Replayed"] == "true"
+    live.portal.call(_reopen_state)
+    assert post_audio(live, b"other", path="/vtc?to=", headers=headers).status_code == 409
+    assert upstream.count("asr") == 1
+
+
+@pytest.mark.parametrize("idle", [False, True])
+def test_expiry_removes_sqlite_rows(monkeypatch, upstream, idle):
+    now = 1_800_000_000.0
+    monkeypatch.setattr(vtc.time, "time", lambda: now)
+    monkeypatch.setattr(vtc, "HISTORY_TTL", 10)
+    monkeypatch.setattr(vtc, "STATE_SWEEP_INTERVAL", 0.02 if idle else 30)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(upstream.handler)))
+    with TestClient(vtc.app) as c, closing(sqlite3.connect(vtc.STATE_PATH)) as db:
+        did = post_audio(c, path="/vtc?to=").json()["id"]
+        now += 11
+        if idle:
+            deadline = time.monotonic() + 0.7
+            while db.execute("SELECT count(*) FROM dictations WHERE id=?", (did,)).fetchone() != (0,):
+                assert time.monotonic() < deadline, "idle sweep did not remove the expired card"
+                time.sleep(0.01)
+        else:
+            assert c.get(f"/vtc/{did}").status_code == 404
+            assert db.execute("SELECT count(*) FROM dictations WHERE id=?", (did,)).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("field", ["text", "raw"])
+def test_redo_does_not_replay_concurrent_revision(live, upstream, field):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    original = live.get(f"/vtc/{source}").json()["text"]
+    upstream.llm = lambda _req: httpx.Response(200, json=llm_reply("другая редактура"))
+    release = threading.Event()
+
+    async def hold(_req):
+        await asyncio.to_thread(release.wait, 2)
+        return httpx.Response(200, text="OK")
+
+    upstream.clip = hold
+    correction = live.post(f"/vtc/{source}/revise?to=clipboard", json={field: "ручной вариант"}).json()
+    try:
+        redo = live.post(f"/vtc/{source}/redo?to=clipboard&edit={str(field == 'raw').lower()}").json()
+        assert redo["id"] != correction["id"]
+        assert redo["text"] == (original if field == "text" else "другая редактура")
+    finally:
+        release.set()
+    settle(live)
+    assert upstream.count("clip") == 2
+    assert upstream.count("llm") == (1 if field == "text" else 3)
+
+
+def test_running_redo_fallback_is_shared(live, upstream):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    upstream.llm = lambda _req: httpx.Response(502)
+    release = threading.Event()
+
+    async def hold(_req):
+        await asyncio.to_thread(release.wait, 2)
+        return httpx.Response(200, json={"ok": True})
+
+    upstream.tg = hold
+    url = f"/vtc/{source}/redo?edit=1&to=telegram"
+    try:
+        first = live.post(url)
+        second = live.post(url)
+        assert first.status_code == second.status_code == 502 and first.json() == second.json()
+    finally:
+        release.set()
+    settle(live)
+    assert upstream.count("tg") == 1
+    assert live.post(url).json()["id"] != first.json()["id"]
+
+
+def test_redo_for_manual_text_after_silence(live, upstream):
+    upstream.asr = lambda _req: httpx.Response(200, json={"text": " "})
+    silence = post_audio(live, path="/vtc?to=")
+    assert silence.status_code == 422
+    revised = live.post(f"/vtc/{silence.json()['id']}/revise", json={"text": "текст без аудио"})
+    did = revised.json()["id"]
+    assert live.post(f"/vtc/{did}/redo?to=clipboard").status_code == 200
+    assert live.post(f"/vtc/{did}/redo?edit=1&to=clipboard").status_code == 409
+    settle(live)
+    assert upstream.sent("clip")[0]["message"] == "текст без аудио"
+
+
+@pytest.mark.parametrize("action", ["redo", "revise"])
+def test_review_idempotency_survives_restart(live, upstream, action):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    url = f"/vtc/{source}/{action}?to=clipboard"
+    headers = {"Idempotency-Key": "review-logical-operation"}
+    body = {"text": "ручная редакция"}
+    first = live.post(url, json=body, headers=headers)
+    settle(live)
+    live.portal.call(_reopen_state)
+    assert live.post(url, json=body, headers=headers).json() == first.json()
+    assert live.post(url.replace("clipboard", "journal"), json=body, headers=headers).status_code == 409
+    assert upstream.count("clip") == 1
+
+
+def test_code_mode_preserves_editor_whitespace_at_every_destination(live, upstream):
+    text = "    x = 1\n\ty = 2\n"
+    upstream.llm = lambda _req: httpx.Response(200, json=llm_reply(text))
+    result = post_audio(live, path="/vtc?mode=code").json()
+    settle(live)
+    assert result["text"] == live.get(f"/vtc/{result['id']}").json()["text"] == text
+    assert upstream.sent("clip")[0]["message"] == upstream.sent("tg")[0]["text"] == text
+    assert vtc.NOTES_FILE.read_text(encoding="utf-8").split("\n", 1)[1] == text + "\n\n"
+
+
+def test_clipboard_size_counts_utf8_and_json_escaping(live, upstream, monkeypatch):
+    source = post_audio(live, path="/vtc?to=").json()["id"]
+    seq = vtc._history[source].seq
+    value = 'а"\\\n' * 40
+    sample = vtc.Dictation(source, seq, vtc._history[source].received, "proof", ("clipboard",))
+    max_bytes = len(vtc._clipboard_payload(value, sample))
+    monkeypatch.setattr(vtc, "MAX_CLIPBOARD_BYTES", max_bytes)
+    url = f"/vtc/{source}/revise?to=clipboard"
+    assert live.post(url, json={"text": value + '"'}).status_code == 413
+    assert live.post(url, json={"text": value}).status_code == 200
+    assert live.post(url.replace("clipboard", "journal"), json={"text": value + '"'}).status_code == 200
+    settle(live)
+    [request] = [r for dest, r in upstream.calls if dest == "clip"]
+    assert len(request.content) == max_bytes
+    assert upstream.sent("clip")[0]["message"] == value
+
+
+def test_monotonic_sequence_survives_clock_regression_and_expiry(live, upstream, monkeypatch):
+    monkeypatch.setattr(vtc, "HISTORY_TTL", 10)
+    now_ns = 1_800_000_000_000_000_000
+    monkeypatch.setattr(vtc.time, "time_ns", lambda: now_ns)
+    monkeypatch.setattr(vtc.time, "time", lambda: now_ns / 1e9)
+    ids = [post_audio(live, audio, path="/vtc?to=").json()["id"] for audio in (b"first", b"second")]
+    sequences = [live.get(f"/vtc/{did}").json()["seq"] for did in ids]
+    assert sequences[1] == sequences[0] + 1
+    now_ns += 11 * 10**9
+    assert live.get("/vtc/recent").json()["items"] == []
+    now_ns -= 15 * 10**9
+    live.portal.call(_reopen_state)
+    later = post_audio(live, b"third", path="/vtc?to=clipboard").json()["id"]
+    settle(live)
+    assert upstream.sent("clip")[0]["seq"] == live.get(f"/vtc/{later}").json()["seq"] == sequences[1] + 1
+
+
+def test_recent_retains_only_authenticated_metadata_and_reports_queue(live, upstream, monkeypatch):
+    upstream.clip = lambda _req: httpx.Response(503)
+    root = post_audio(live, path="/vtc?to=clipboard").json()["id"]
+    version = live.post(f"/vtc/{root}/revise", json={"text": "секретный текст"}).json()["id"]
+    settle(live)
+    monkeypatch.setattr(vtc, "TG_BOT_TOKEN", "")
+    skipped = post_audio(live, b"no telegram configured", path="/vtc?to=telegram").json()["id"]
+    settle(live)
+    monkeypatch.setattr(vtc, "WEBHOOK_TOKEN", "hook")
+    assert live.get("/vtc/recent").status_code == 401
+    auth = {"Authorization": "Bearer hook"}
+    response = live.get("/vtc/recent", headers=auth)
+    assert response.headers["cache-control"] == "no-store"
+    unavailable, draft, failed = response.json()["items"]
+    assert unavailable["id"] == skipped and unavailable["state"] == "failed"
+    assert draft["id"] == version and draft["source"] == root and draft["state"] == "draft"
+    assert failed["state"] == "failed" and failed["source"] is None
+    assert set(draft) == set(failed) == {"id", "source", "received", "mode", "state", "expires_in_s"}
+    stats = live.get("/vtc/stats", headers=auth).json()
+    assert stats["storage"]["used"] == 3 and stats["storage"]["fill_ratio"] == 3 / vtc.STATE_MAX
+    assert stats["clipboard_queue"]["size"] == 1 and stats["clipboard_queue"]["oldest_age_s"] >= 0
