@@ -11,6 +11,7 @@ let cardToken = null;
 let pendingRead = null;
 let busy = false;
 let recentCards = [];
+let pendingRecentCards = null;
 let recentRequest = 0;
 const pendingPosts = new Map();
 
@@ -83,6 +84,11 @@ async function act(action) {
   catch (error) { status(error.message); }
   finally {
     busy = false;
+    if (pendingRecentCards !== null) {
+      const cards = pendingRecentCards;
+      pendingRecentCards = null;
+      showCardLists(cards);
+    }
     updateControls();
   }
 }
@@ -277,6 +283,12 @@ function showVersions() {
   if (versions.some(card => card.id === here)) el('versions').value = here;
 }
 
+function showCardLists(cards) {
+  recentCards = cards;
+  showRecent();
+  showVersions();
+}
+
 async function refreshRecent() {
   const request = ++recentRequest;
   el('recent-status').textContent = 'Загрузка списка…';
@@ -284,9 +296,8 @@ async function refreshRecent() {
   if (request !== recentRequest) return;
   const notes = [];
   if (recents.status === 'fulfilled' && Array.isArray(recents.value?.items)) {
-    recentCards = recents.value.items;
-    showRecent();
-    showVersions();
+    if (busy) pendingRecentCards = recents.value.items;
+    else showCardLists(recents.value.items);
   } else {
     notes.push(`Список недоступен: ${recents.reason?.message ?? 'некорректный ответ сервера'}.`);
   }
@@ -311,10 +322,9 @@ function registerActions() {
   el('did').addEventListener('input', updateControls);
   el('token').addEventListener('input', () => {
     recentRequest++;
-    recentCards = [];
+    pendingRecentCards = null;
     el('recent-status').textContent = '';
-    showRecent();
-    showVersions();
+    showCardLists([]);
     updateControls();
   });
   el('token').addEventListener('change', () => {

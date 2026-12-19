@@ -1165,6 +1165,41 @@ def test_telegram_progress_does_not_rewrite_card_for_each_part(live, upstream, m
                           (response.json()["id"],)).fetchone() == (sent, 0)
 
 
+def test_restart_keeps_committed_telegram_progress_when_card_write_fails(live, upstream, monkeypatch):
+    monkeypatch.setattr(vtc, "TG_LIMIT", 40)
+    upstream.llm = lambda _req: httpx.Response(200, json=llm_reply("а" * 55))
+    original = vtc._write_state
+
+    def reject_second_part(_req):
+        if upstream.count("tg") == 1:
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(403)
+
+    def fail_card_write(did, payload, deleted, metadata=None):
+        if did and upstream.count("tg"):
+            raise sqlite3.OperationalError("card write interrupted after Telegram request")
+        original(did, payload, deleted, metadata)
+
+    upstream.tg = reject_second_part
+    with monkeypatch.context() as changes:
+        changes.setattr(vtc, "_write_state", fail_card_write)
+        did = post_audio(live, path="/vtc?to=telegram").json()["id"]
+        settle(live)
+    assert upstream.count("tg") == 2
+    with closing(sqlite3.connect(vtc.STATE_PATH)) as db:
+        payload = db.execute("SELECT data FROM dictations WHERE id=?", (did,)).fetchone()[0]
+        assert json.loads(payload)["telegram_sent"] == 0
+        assert db.execute("SELECT sent, uncertain FROM delivery_state WHERE id=?", (did,)).fetchone() == (1, 0)
+
+    live.portal.call(_reopen_state)
+    assert live.get(f"/vtc/{did}").json()["telegram"] == {"sent": 1, "uncertain": False}
+    upstream.tg = lambda _req: httpx.Response(200, json={"ok": True})
+    assert live.post(f"/vtc/{did}/resend?confirm_uncertain=1").status_code == 200
+    settle(live)
+    assert [m["text"].split(" ", 1)[0] for m in upstream.sent("tg")] == ["(1/2)", "(2/2)", "(2/2)"]
+    assert live.get(f"/vtc/{did}").json()["telegram"] == {"sent": 2, "uncertain": False}
+
+
 def test_existing_telegram_card_resumes_legacy_chunk_boundaries(live, upstream, monkeypatch):
     monkeypatch.setattr(vtc, "TG_LIMIT", 30)
     monkeypatch.setattr(vtc.time, "time", lambda: 1_800_000_000.0)

@@ -281,6 +281,52 @@ def test_resend_uses_previewed_saved_message_and_destinations(run_review):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Для review.js нужен Node.js")
+def test_recent_refresh_waits_to_redraw_lists_during_save(run_review):
+    run_review(r"""
+(async () => {
+  const context = setup();
+  const el = context.el;
+  const item = {received: '2026-12-12T10:00:00+03:00', mode: 'proof', state: 'draft'};
+  const items = [{...item, id: A}, {...item, id: B, source: A}];
+  let finishRecent, finishSave;
+  context.fetch = async (path) => {
+    if (path === '/vtc/recent') return reply({items});
+    if (path === '/vtc/stats') return reply({});
+    if (path === `/vtc/${A}`) return reply(card(A));
+    throw new Error(`Unexpected request ${path}`);
+  };
+  el('token').value = 'valid';
+  await open(context, A);
+  const versions = () => el('versions').children.map(option => option.value);
+  assert.deepEqual(versions(), ['', A, B]);
+
+  context.fetch = async (path) => {
+    if (path === '/vtc/recent') return new Promise(resolve => { finishRecent = resolve; });
+    if (path === '/vtc/stats') throw new DOMException('Запрос прерван', 'AbortError');
+    if (path === `/vtc/${A}/revise?to=`) return new Promise(resolve => { finishSave = resolve; });
+    throw new Error(`Unexpected request ${path}`);
+  };
+  const refreshing = el('token').fire('change');
+  el('text').value = 'Новая правка';
+  const saving = el('save').fire();
+  assert.ok(el('versions').disabled);
+  finishRecent(reply({items: [...items, {...item, id: C, source: B}]}));
+  await refreshing;
+  assert.match(el('recent-status').textContent, /Запрос прерван/);
+  assert.deepEqual(versions(), ['', A, B]);
+
+  finishSave(reply({detail: 'Хранилище недоступно'}, 503));
+  await saving;
+  assert.equal(el('status').textContent, 'Хранилище недоступно');
+  assert.equal(el('text').value, 'Новая правка');
+  assert.equal(el('versions').disabled, false);
+  assert.deepEqual(versions(), ['', A, B, C]);
+  assert.equal(el('versions').value, A);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Для review.js нужен Node.js")
 def test_recent_own_versions_and_fragment_comparison(run_review):
     run_review(r"""
 (async () => {

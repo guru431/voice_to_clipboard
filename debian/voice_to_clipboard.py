@@ -218,6 +218,7 @@ def _write_state(did: str | None, payload: str | None, deleted: set[str],
         if metadata is not None:
             seq, operation, digest, layout, sent, uncertain = metadata
             _db.execute("UPDATE sequence SET last=? WHERE last < ?", (seq, seq))
+            # Telegram progress is committed independently of the card by _write_telegram_progress.
             _db.execute("INSERT INTO delivery_state VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
                         (did, operation, digest, layout, sent, uncertain))
 
