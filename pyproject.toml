@@ -1,0 +1,15 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Сервис лежит в debian/ плоским модулем — так его запускает uvicorn на проде.
+pythonpath = ["debian"]
+markers = [
+    "integration: ходит в сеть, к шлюзу, Whisper или Telegram, либо дольше секунды",
+    "manual: запускается руками",
+]
+addopts = "-m 'not integration and not manual'"
+timeout = 30
+# Starlette 1.x хочет для TestClient форк httpx2; сервис на проде работает на httpx,
+# и тесты гоняют его же.
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient` is deprecated"]
+# tmp_path — только у упавших тестов: три прогона по умолчанию в pytest-of-<user> забивали C: (2026-10-21)
+tmp_path_retention_policy = "failed"

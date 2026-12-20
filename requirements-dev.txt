@@ -1,0 +1,4 @@
+# Команды запуска тестов приведены в README.md.
+-r debian/requirements.txt
+pytest
+pytest-timeout
