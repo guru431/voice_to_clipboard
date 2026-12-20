@@ -1,69 +1,147 @@
-# voice_to_clipboard
+<p align="center">
+  <img src="docs/icon.svg" alt="" width="72" height="72">
+</p>
 
-Диктовка с телефона: аудио распознаётся (GigaAM v3), текст правит LLM-редактор, а результат
-попадает в буфер обмена на компьютере Windows (с всплывающим уведомлением), в Telegram и в журнал
-в NextCloud.
+<h1 align="center">Voice to Clipboard</h1>
 
-## Из чего состоит
+<p align="center">
+  <strong>Dictate on your phone. Press Ctrl+V on Windows.</strong><br>
+  Your server turns speech into text for the Windows clipboard, Telegram or a Markdown journal.
+</p>
 
-| Часть | Где работает | Что делает |
-|---|---|---|
-| `debian/` | debian voice.example.test | FastAPI-сервис: приём аудио `POST /vtc`, распознавание, LLM, рассылка; `GET /vtc/health` |
-| `Voice_to_Clipboard.ps1` | Windows clipboard.example.test | приёмник `:8123/clipboard/` → буфер обмена и toast; забирает диктовки, не дошедшие, пока Windows был выключен; `-Restore` — выбор одной из последних обратно в буфер |
-| `Voice_to_Clipboard_task.ps1` | Windows | ставит задачу `Voice_to_Clipboard` при входе пользователя и ярлык «Вернуть диктовку» в меню «Пуск» |
+<p align="center">
+  <strong>English</strong> · <a href="README.ru.md">Русский</a><br>
+  <a href="#features">Features</a> · <a href="#screenshots">Screenshots</a> ·
+  <a href="#getting-started">Getting started</a> · <a href="#documentation">Documentation</a>
+</p>
 
-В `debian/`: `voice_to_clipboard.py` (сервис), `prompt.md` (промпт редактора),
-`voice-to-clipboard.service` (systemd), `voice-to-clipboard.env.example` (образец настроек),
-`requirements.txt`, `README.md` (первичная установка). Тесты — `tests/`.
+[![A spoken invitation on the left and a message ready to send on the right, with Windows and Telegram selected](docs/screenshots/review.png)](docs/screenshots/review.png)
 
-Клиенты — Automate на Android и ярлык Shortcuts на iOS: шлют аудио на `https://voice.example.test/vtc` с
-заголовком `Authorization: Bearer <WEBHOOK_TOKEN>`. Копии клиентов с токеном в этот репозиторий
-не кладутся.
+*An invitation to a photo walk, before and after editing. The [gallery](docs/screenshots/README.md) shows the real interface with fictional English and Russian examples. The controls and the supplied editing prompts are in Russian.*
 
-## Тесты
+## Features
 
-```bash
-.venv/Scripts/python -m pytest -q             # быстрый набор
-.venv/Scripts/python -m pytest <путь> -q      # точечно
-powershell -NoProfile -Command "Invoke-Pester -Path tests"
+Record a thought with **Shortcuts on iOS** or **Automate on Android**. The shortcut sends the audio to your server. For everyday notes, have the Windows listener copy the result and show a notification. For a message you want to check, save a draft first.
+
+### Choose how much to edit
+
+| Mode | How the text changes |
+| --- | --- |
+| [`proof`](debian/prompt.md) · default | Fixes punctuation, grammar and obvious recognition errors. Removes false starts and repetitions.<br>“the the path is open again” → “The path is open again.” |
+| [`verbatim`](debian/prompt-verbatim.md) | Adds punctuation while keeping hesitations, repetitions and word order.<br>“we can we can walk” → “We can, we can walk.” |
+| [`message`](debian/prompt-message.md) | Organizes speech into paragraphs or a list, as in the invitation above. |
+| [`code`](debian/prompt-code.md) | Writes out spoken commands, file names and symbols as text.<br>“git status dash dash short” → `git status --short` |
+
+Add names and technical terms to a private dictionary. The service reads it each time it calls the editor. Results depend on your models and the language of the recording.
+
+### Check the details before sending
+
+- Compare the transcript with the edited text or request a second version in another mode. The review page highlights changes to numbers, units, dates, negations and paths. Restore a single passage without losing your other edits.
+- Fix the transcript and run the editor again, or edit the final text directly. Saving creates a new version and keeps the original available in history.
+- Choose **Windows clipboard**, **Telegram**, **Markdown journal** or any combination. The journal appends a timestamped entry to a local file that can be part of a Nextcloud folder.
+
+### Pick up where you left off
+
+- **PC offline?** The server queues missed clipboard deliveries for up to 12 hours by default. The listener checks at sign-in and every five minutes. A late dictation cannot overwrite a newer one.
+- **Copied something else?** Open **Вернуть диктовку** (Restore dictation) from the Windows Start menu. Filter unread entries, copy one again or pause automatic copying and notifications for an hour.
+- **Only one destination failed?** Retry just that delivery. Long Telegram messages resume at the first unconfirmed part. If the last attempt may have succeeded, the page asks before risking a duplicate.
+
+## Screenshots
+
+The meeting time changed from **18:30** to **18:00** in a draft. The comparison catches it. After the correction, Telegram receives the message while the PC is offline. The retry panel offers only the clipboard.
+
+| **Restore the original time** | **Retry delivery to Windows** |
+| --- | --- |
+| [![The comparison highlights 18:30 and 18:00 side by side](docs/screenshots/compare.png)](docs/screenshots/compare.png) | [![Telegram succeeded and the saved message is ready to retry on Windows](docs/screenshots/resend.png)](docs/screenshots/resend.png) |
+
+**On a phone** you can find a draft, edit the invitation and check which destinations received it.
+
+<p align="center">
+  <a href="docs/screenshots/queue-mobile.png"><img src="docs/screenshots/queue-mobile.png" alt="Draft filter and one queued clipboard delivery" width="228"></a>
+  <a href="docs/screenshots/message-mobile.png"><img src="docs/screenshots/message-mobile.png" alt="Edited invitation on a phone" width="228"></a>
+  <a href="docs/screenshots/delivery-mobile.png"><img src="docs/screenshots/delivery-mobile.png" alt="Clipboard and Telegram confirmed, journal skipped" width="228"></a>
+</p>
+
+**On Windows** the history window lists only dictations handled by the listener. It does not collect other clipboard contents.
+
+[![Windows dictation history with the meeting time selected and three unread notes](docs/screenshots/history.png)](docs/screenshots/history.png)
+
+[Open the full gallery and walkthrough](docs/screenshots/README.md) or click any screenshot to view it at full size.
+
+## Getting started
+
+The repository contains a **Debian service** and a **Windows listener**. You provide the model endpoints and configure the recording shortcut on your phone.
+
+| Component | Setup |
+| --- | --- |
+| Server | Python 3.13, FastAPI, systemd, local storage for SQLite and an HTTPS reverse proxy for `/vtc`. |
+| Models | The example uses GigaAM v3 for speech recognition and the `chat` role for editing through LiteLLM. Set your own transcription and chat completion URLs, models and credentials. |
+| Windows | Windows PowerShell, an interactive user session and a private network path from the server to port `8123`. |
+| Other destinations | For Telegram, supply a bot token and chat ID. For the journal, choose a writable Markdown file and allow its directory in the systemd unit. |
+
+1. Follow the [Debian installation guide](debian/README.md#деплой-на-debian) (in Russian). Replace the installation-specific addresses, paths and chat ID in the [settings template](debian/voice-to-clipboard.env.example). Set separate `WEBHOOK_TOKEN` and `CLIPBOARD_TOKEN` values. Keep the filled file in `/etc/voice_to_clipboard/` and check `GET /vtc/health` after startup.
+2. For Windows delivery, set the user's `CLIPBOARD_TOKEN` to the same clipboard token and `VTC_PENDING_URL` to your server's `/vtc/clipboard/pending` URL. Set `CLIPBOARD_URL` on the server to `http://<pc>:8123/clipboard/`. Restrict access to the server on a trusted network.
+3. Keep both PowerShell files together. Run [Voice_to_Clipboard_task.ps1](Voice_to_Clipboard_task.ps1) as administrator for the intended user, then start or restart the `Voice_to_Clipboard` task in that user's session. The installer also creates the Start menu shortcut.
+
+### Try a draft first
+
+With `WEBHOOK_TOKEN` set in your PowerShell session, replace the example host and use a short recording. The default upload limit is **25 MiB**.
+
+```powershell
+$base = 'https://voice.example.org'
+$headers = @{ Authorization = "Bearer $env:WEBHOOK_TOKEN" }
+$draft = Invoke-RestMethod -Method Post -Uri "$base/vtc?mode=message&to=" `
+    -Headers $headers -ContentType 'audio/mp4' -InFile .\sample.m4a
+$draft.text
+"$base/vtc/$($draft.id)/review"
 ```
 
-pytest проверяет сервис (приём, распознавание и редактуру, доставки, карточки) с подменённой сетью,
-Pester — слушатель буфера обмена и установщик задачи. Живые проверки через шлюз и приёмка цепочки — `tests/test_live.py`.
-Окружение — `.venv` на Python 3.13, как на проде; собирается `venv` + `pip`, а не uv (порядок —
-[CLAUDE.md](CLAUDE.md), раздел «Тесты»):
+Open the printed URL, enter the webhook token in **Токен доступа** and click **Открыть** (Open). Review the text, select the destinations and click **Отправить готовый текст** (Send). Check **Обновить статус** (Refresh status) for the outcome at each destination. The initial response arrives before delivery finishes.
 
-```bash
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements-dev.txt
+| Request | Result |
+| --- | --- |
+| `POST /vtc?mode=message&to=` | Save a draft for review. No delivery. |
+| `POST /vtc?to=clipboard` | Proofread and copy to Windows. |
+| `POST /vtc?to=clipboard,telegram` | Copy to Windows and send to Telegram. |
+| `POST /vtc` | **Omitting `to` selects all three destinations**, including the journal. |
+
+On your phone, configure **Record Audio → Get Contents of URL** in Shortcuts or **Record audio → HTTP request** in Automate. Send the recording as the POST body with the same URL, content type and authorization header as above. Keep the token out of the URL and exported shortcuts. When retrying an upload, reuse one `Idempotency-Key` per recording.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Phone["Phone shortcut"] -->|Audio| API["FastAPI on Debian"]
+    Browser["Review page"] <--> API
+    API <-->|Audio / transcript| ASR["Speech recognition"]
+    API <-->|Transcript / edited text| LLM["LLM editor"]
+    API <--> DB[("Local SQLite")]
+    API <-->|Push / catch-up| PC["Windows listener"]
+    API --> TG["Telegram bot"]
+    API --> MD["Markdown journal"]
 ```
 
-## Деплой
+**Data and privacy.** The service sends audio to the speech endpoint and text, including any dictionary entries, to the editor. It stores transcripts, versions and delivery progress in SQLite without saving audio. By default, completed history is limited to 100 entries or 24 hours, with separate protection for pending clipboard deliveries. Windows history, Telegram, the journal and model providers have their own retention policies.
 
-- debian: первичная установка, обновление и откат — [debian/README.md](debian/README.md); затем
-  сверить боевые файлы с git.
-- work: от администратора запустить `Voice_to_Clipboard_task.ps1` из каталога, где рядом лежит
-  `Voice_to_Clipboard.ps1`, и перезапустить задачу. Установщик кладёт слушатель в профиль пользователя,
-  выдаёт его SID URLACL только на `http://+:8123/clipboard/` и ставит задачу с `RunLevel Limited`.
-  При обновлении прежней задачи с `Highest` установщик нужно запустить повторно.
-  Слушатель должен жить в сессии пользователя, а не в session 0, и требует переменную
-  `CLIPBOARD_TOKEN` пользователя — тот же токен, что у сервиса на debian.
+### Development
 
-Параметры диктовки (`mode`, `to`, `Idempotency-Key`), карточки `GET /vtc/<id>`, повтор без аудио и
-статистика — раздел «API для клиентов» в [debian/README.md](debian/README.md).
-Карточки и очередь сохраняются в SQLite на локальном диске debian. Страница `/vtc/review`
-позволяет проверить и исправить текст перед отправкой; действие досылки продолжает только
-неудавшиеся назначения и неподтверждённые части Telegram. Доступ — по `WEBHOOK_TOKEN`.
+Run the fast service tests from the repository root on Windows. Install Node.js 18 or later to include the review page tests.
 
-## Где работает
+```powershell
+py -3.13 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest -q
+```
 
-- debian voice.example.test: `/opt/voice_to_clipboard/`, служба `voice-to-clipboard.service`, порт
-  43171, снаружи — `https://voice.example.test/vtc` (Apache `ProxyPass`). Секреты —
-  `/etc/voice_to_clipboard/voice_to_clipboard.env`.
-- Windows clipboard.example.test: `%UserProfile%\Voice_to_Clipboard.ps1`, порт 8123.
-- Распознавание и LLM — через шлюз LiteLLM на шлюз (маршрут `/speech/lite/transcriptions` и роль
-  `chat`, ключ `ключ API шлюза`).
+The fast tests use temporary databases and simulated services. [PowerShell tests](tests/Voice_to_Clipboard.Tests.ps1) cover the listener and [task installer](tests/Voice_to_Clipboard_task.Tests.ps1) with Pester 5.5 or later. [Live checks](tests/test_live.py) run separately and require explicit configuration.
 
-## Документы
+## Documentation
 
-- [CLAUDE.md](CLAUDE.md) — части, деплой, внешние зависимости, правила; [AGENTS.md](AGENTS.md) — памятка.
+| Read this | For |
+| --- | --- |
+| [Русское описание](README.ru.md) | The complete overview in Russian |
+| [Screenshot gallery](docs/screenshots/README.md) | Desktop, mobile and Windows examples in both languages |
+| [Client API](debian/README.md#api-для-клиентов) | Upload formats, history, revisions, retries and error responses (Russian) |
+| [Deployment and rollback](debian/README.md#обновление-и-откат) | Updating the service and verifying a revision (Russian) |
+| [Windows listener](Voice_to_Clipboard.ps1) | Clipboard delivery, notifications, local history and recovery |
+| [Project notes](CLAUDE.md) | Installation details, dependencies and test commands for maintainers (Russian) |
