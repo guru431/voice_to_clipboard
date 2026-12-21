@@ -14,8 +14,9 @@
    - append в `/var/lib/voice_to_clipboard/notes.md` с меткой времени приёма
    - `sendMessage` в Telegram в настроенный чат; текст длиннее 4096 единиц UTF-16 уходит частями
      `(1/N)`, по порядку,
-   - `POST` на Windows Clipboard API (`clipboard.example.test:8123/clipboard/`) с `seq` — микросекундами приёма:
-     слушатель не даст поздно доставленной ранней диктовке затереть более свежую (`applied: false`).
+   - `POST` на Windows Clipboard API (`clipboard.example.test:8123/clipboard/`) с целым монотонным `seq`.
+     Номер опирается на время приёма в микросекундах и растёт даже при переводе часов назад.
+     Слушатель не даст поздно доставленной ранней диктовке затереть более свежую (`applied: false`).
 
    Буфер повторяется до трёх раз при сбое сети, `429` (с учётом `Retry-After` до 30 с) и `5xx`;
    Telegram автоматически повторяет только `429`: при потере ответа или `5xx` исход неизвестен.
@@ -67,7 +68,8 @@ sudo systemctl enable --now voice-to-clipboard
 
 ## Smoke-test
 
-С debian (или любой LAN-машины, у которой есть `.m4a`):
+Команда выполняет доставку во все три назначения. Запускайте её с разрешения владельца
+на debian или другой LAN-машине с тестовой `.m4a`.
 
 ```bash
 curl -X POST http://voice.example.test:43171/vtc \
@@ -103,7 +105,7 @@ curl -X POST http://voice.example.test:43171/vtc \
 
 ## API для клиентов
 
-Клиенты (Automate на Android, ярлык Shortcuts на iOS — см. CLAUDE.md проекта) шлют на:
+[Automate на Android и Shortcuts на iOS](../docs/operations.md#мобильные-клиенты) отправляют аудио по следующим адресам.
 
 - из LAN: `http://voice.example.test:43171/vtc`
 - через интернет: `https://voice.example.test/vtc` через настроенный HTTPS-прокси.

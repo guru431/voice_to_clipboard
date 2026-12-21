@@ -144,4 +144,5 @@ The fast tests use temporary databases and simulated services. [PowerShell tests
 | [Client API](debian/README.md#api-для-клиентов) | Upload formats, history, revisions, retries and error responses (Russian) |
 | [Deployment and rollback](debian/README.md#обновление-и-откат) | Updating the service and verifying a revision (Russian) |
 | [Windows listener](Voice_to_Clipboard.ps1) | Clipboard delivery, notifications, local history and recovery |
-| [Project notes](CLAUDE.md) | Installation details, dependencies and test commands for maintainers (Russian) |
+| [Operations](docs/operations.md) | Windows setup, mobile clients, dependencies (Russian) |
+| [Maintainer instructions](CLAUDE.md#тесты) | Python and PowerShell test commands (Russian) |
