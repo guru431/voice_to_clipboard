@@ -146,3 +146,7 @@ The fast tests use temporary databases and simulated services. [PowerShell tests
 | [Windows listener](Voice_to_Clipboard.ps1) | Clipboard delivery, notifications, local history and recovery |
 | [Operations](docs/operations.md) | Windows setup, mobile clients, dependencies (Russian) |
 | [Maintainer instructions](CLAUDE.md#тесты) | Python and PowerShell test commands (Russian) |
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
