@@ -3,9 +3,12 @@ __pycache__/
 .pytest_cache/
 .tmp/
 .env
-# Экспорт клиентов (Automate, Shortcuts) несёт WEBHOOK_TOKEN.
+*.env
+*.sqlite3
+*.sqlite3-*
+# Экспорт клиентов может содержать WEBHOOK_TOKEN.
 *.flo
 *.shortcut
 
-# локальные настройки Claude Code (.env — с ключами)
+# локальные настройки Claude Code и claude-switch (.env — с ключами)
 .claude/

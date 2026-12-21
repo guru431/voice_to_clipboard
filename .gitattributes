@@ -6,7 +6,7 @@
 # requirements и шаблон env (а с ним EnvironmentFile) иначе приехали бы с CRLF.
 debian/**       text eol=lf
 
-# PowerShell на Windows (work) — только CRLF и UTF-8 с BOM, см. CLAUDE.md.
+# PowerShell на Windows — CRLF и UTF-8 с BOM.
 # Правило стоит последним: при нескольких совпадениях выигрывает последнее.
 *.ps1           text eol=crlf
 *.cmd           text eol=crlf

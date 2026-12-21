@@ -1,5 +1,5 @@
 ﻿# Pester 5+ тесты Voice_to_Clipboard.ps1: файл dot-source'ится ради функций, слушатель не
-# стартует. Буфер обмена и toast подменены моками. Запуск — CLAUDE.md, раздел «Тесты».
+# стартует. Буфер обмена и уведомления подменены в тестах.
 
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\Voice_to_Clipboard.ps1')
@@ -308,6 +308,11 @@ Describe 'Sync-Pending' {
         )
         Mock Get-Pending { $script:pending }
         Mock Confirm-Pending { }
+    }
+
+    It 'пропускает запрос очереди, если адрес не настроен' {
+        Sync-Pending '' 'Bearer x' $state -AutoApply
+        Should -Invoke Get-Pending -Times 0 -Exactly
     }
 
     It 'при старте свежая — в буфер, все — в историю и подтверждены' {

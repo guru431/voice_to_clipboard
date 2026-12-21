@@ -2,7 +2,7 @@
 
 integration — отдельно проверяет редактор на заданном raw и качество ASR на аудио.
 Эти проверки не доказывают фактическую доставку: её проверяет только manual.
-Нужен ключ потребителя: `LLM_API_KEY=<ключ API шлюза>`. Промпты — из debian/.
+Задайте `LLM_API_KEY`, адреса и имена моделей ваших серверов. Промпты — из debian/.
 Записи для распознавания — в каталоге `VTC_ASR_SAMPLES` вне репозитория (голос — личные данные):
 `<имя>.m4a|.ogg|.wav|.mp3` и рядом `<имя>.txt` с эталоном — фразами по строке или всем текстом;
 из каждой строки в распознанном должно найтись не меньше ASR_RECALL слов в исходном порядке.
@@ -94,9 +94,8 @@ EDITOR_CASES = [
 def gateway(monkeypatch):
     key = os.environ.get("LLM_API_KEY")
     if not key:
-        pytest.skip("нужен LLM_API_KEY — ключ потребителя шлюза voice-to-clipboard")
+        pytest.skip("нужен LLM_API_KEY")
     monkeypatch.setattr(vtc, "LLM_API_KEY", key)
-    monkeypatch.setattr(vtc, "WHISPER_API_KEY", key)
     monkeypatch.setattr(vtc, "PROMPT_PATH", DEBIAN / "prompt.md")
     monkeypatch.setattr(vtc, "DICTIONARY_PATH", DEBIAN / "нет-словаря.md")
 

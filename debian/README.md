@@ -5,13 +5,14 @@
 ## Цепочка
 
 1. Клиент (Automate на Android, Shortcuts на iOS) шлёт `POST` с аудио (raw body) на endpoint сервиса.
-2. Сервис → распознавание через шлюз LiteLLM (`gateway.example.test:4000/speech/lite/transcriptions` —
-   сквозной маршрут к службе диктовки, GigaAM v3 на процессоре; так обращение попадает в учёт).
+2. Сервис отправляет аудио на `WHISPER_URL`. Укажите адрес и модель сервиса распознавания.
+   Шлюз можно использовать, если он поддерживает этот маршрут.
    Пустой результат (тишина, шум) — ответ `422`, редактор и назначения не вызываются.
-3. Текст → LLM-редактор через тот же шлюз (роль `chat`) с промптом режима ([prompt.md](prompt.md) и `prompt-*.md`).
+3. Сервис отправляет текст на `LLM_URL` с моделью `LLM_MODEL` и промптом выбранного режима
+   ([prompt.md](prompt.md) и `prompt-*.md`).
    Обрезанный (`finish_reason=length`), пустой или не по схеме ответ — ошибка, а не результат.
 4. Доставка — после ответа клиенту, по назначениям независимо: сбой одного не останавливает остальные.
-   - append в `/var/lib/voice_to_clipboard/notes.md` с меткой времени приёма
+   - запись в Markdown-журнал `NOTES_FILE` с меткой времени приёма,
    - `sendMessage` в Telegram в настроенный чат; текст длиннее 4096 единиц UTF-16 уходит частями
      `(1/N)`, по порядку,
    - `POST` на Windows Clipboard API (`clipboard.example.test:8123/clipboard/`) с целым монотонным `seq`.
@@ -63,16 +64,17 @@ sudo systemctl enable --now voice-to-clipboard
 Добавьте разрешённый каталог через `ReadWritePaths` в drop-in systemd. Пару `NOTES_OWNER_UID` и
 `NOTES_OWNER_GID` задайте для пользователя службы.
 
-Вход для телефона настройте через HTTPS-прокси. Ограничьте прямой доступ к порту FastAPI и к
-порту приёмника Windows доверенной сетью. Личный словарь, если он нужен, укажите в `DICTIONARY_PATH`.
+FastAPI слушает `127.0.0.1:43171`. Для телефона и очереди Windows настройте HTTPS-прокси.
+Ограничьте доступ к порту приёмника Windows доверенной сетью. Личный словарь можно указать
+в `DICTIONARY_PATH`.
 
 ## Smoke-test
 
 Команда выполняет доставку во все три назначения. Запускайте её с разрешения владельца
-на debian или другой LAN-машине с тестовой `.m4a`.
+на сервере с тестовой `.m4a`. Для запуска с другого компьютера используйте URL HTTPS-прокси.
 
 ```bash
-curl -X POST http://voice.example.test:43171/vtc \
+curl -X POST http://127.0.0.1:43171/vtc \
   -H 'Content-Type: audio/mp4' \
   -H "Authorization: Bearer $WEBHOOK_TOKEN" \
   --data-binary @sample.m4a \
@@ -93,7 +95,7 @@ curl -X POST http://voice.example.test:43171/vtc \
 Тест проверяет подтверждения сервиса. Для приёмки проверьте новую фразу в самом буфере, Telegram
 и записи NextCloud по выбранным назначениям. Переменные запуска описаны в docstring теста.
 
-`curl http://voice.example.test:43171/vtc/health` — готовность: промпты всех режимов читаются и непусты
+`curl http://127.0.0.1:43171/vtc/health` — готовность: промпты всех режимов читаются и непусты
 (path под ProxyPass `/vtc/...`).
 
 ## Где взять секреты
@@ -107,7 +109,7 @@ curl -X POST http://voice.example.test:43171/vtc \
 
 [Automate на Android и Shortcuts на iOS](../docs/operations.md#мобильные-клиенты) отправляют аудио по следующим адресам.
 
-- из LAN: `http://voice.example.test:43171/vtc`
+- с сервера: `http://127.0.0.1:43171/vtc`
 - через интернет: `https://voice.example.test/vtc` через настроенный HTTPS-прокси.
 
 Тело — raw audio bytes с `Content-Type: audio/mp4` (или multipart с полем `file`/`data`), не больше

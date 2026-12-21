@@ -21,7 +21,7 @@ $t_name	= 'Voice_to_Clipboard'
 $t_exe	= "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $t_user	= $User
 
-# Профиль — по SID: установщик может работать от другой учётки (по SSH).
+# Профиль определяем по SID целевого пользователя.
 $sid = (New-Object Security.Principal.NTAccount($t_user)).Translate([Security.Principal.SecurityIdentifier]).Value
 $profileDir = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction Stop).ProfileImagePath
 $listener = Join-Path $profileDir 'Voice_to_Clipboard.ps1'

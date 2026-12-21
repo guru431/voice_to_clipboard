@@ -1,9 +1,8 @@
 """Voice → распознавание → LLM редактор → файл/Telegram/clipboard.
 
-Сервис распознавания, редактирования и доставки диктовок.
 Слушает HTTP, принимает голосовой файл (raw body или multipart `file`),
-прогоняет через распознавание (STT) → LLM-редактор (оба — через шлюз) и доставляет результат:
-  • append в файл-журнал (NextCloud user folder),
+прогоняет через распознавание (STT) → LLM-редактор и доставляет результат:
+  • запись в Markdown-журнал,
   • сообщение в Telegram,
   • POST на Windows Clipboard API.
 Назначения независимы: сбой одного не останавливает остальные. Карточка каждой
@@ -43,30 +42,26 @@ from starlette.datastructures import UploadFile
 # Config from env
 # ---------------------------------------------------------------------------
 
-# URL службы распознавания речи.
 WHISPER_URL = os.environ.get(
-    "WHISPER_URL", "http://127.0.0.1:4000/speech/lite/transcriptions")
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "gigaam-v3")
+    "WHISPER_URL", "http://127.0.0.1:8000/v1/audio/transcriptions")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-1")
 
-# URL и модель редактора.
-LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:4000/v1/chat/completions")
+LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8000/v1/chat/completions")
 LLM_MODEL = os.environ.get("LLM_MODEL", "chat")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
-# Ключ шлюза один на обе услуги: роль `chat` и сквозной маршрут распознавания
-# авторизуются им же. Отдельная переменная оставлена на случай, когда служба
-# речи снова окажется вне шлюза, — тогда сюда кладётся её собственный токен.
+# Задайте отдельный ключ, если у сервиса распознавания свои учётные данные.
 WHISPER_API_KEY = os.environ.get("WHISPER_API_KEY", "") or LLM_API_KEY
 
 # Промпт режима по умолчанию (корректура); у остальных режимов — prompt-<режим>.md рядом.
-PROMPT_PATH = Path(os.environ.get("PROMPT_PATH", "/opt/voice_to_clipboard/prompt.md"))
+PROMPT_PATH = Path(os.environ.get("PROMPT_PATH", Path(__file__).with_name("prompt.md")))
 # Личный словарь имён и терминов — приватный файл вне git; нет файла — нет словаря.
 DICTIONARY_PATH = Path(os.environ.get("DICTIONARY_PATH", "/etc/voice_to_clipboard/dictionary.md"))
 
 NOTES_FILE = Path(os.environ.get(
     "NOTES_FILE",
-    "/var/lib/voice_to_clipboard/notes.md",
+    "/var/lib/voice_to_clipboard/dictations.md",
 ))
-# www-data uid/gid on debian — для chown после write (если процесс запущен от www-data, no-op)
+# UID/GID www-data на Debian для записи в общий журнал.
 NOTES_OWNER_UID = int(os.environ.get("NOTES_OWNER_UID", "33"))
 NOTES_OWNER_GID = int(os.environ.get("NOTES_OWNER_GID", "33"))
 
@@ -75,8 +70,7 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 
 CLIPBOARD_URL = os.environ.get("CLIPBOARD_URL", "http://127.0.0.1:8123/clipboard/")
 
-# Bearer для входящего webhook. Пустой токен — ошибка настройки (служба не стартует):
-# /vtc опубликован в интернет. Без auth — только явным WEBHOOK_AUTH=off.
+# Bearer для входящего webhook. Без auth — только явным WEBHOOK_AUTH=off.
 WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN", "")
 WEBHOOK_AUTH = os.environ.get("WEBHOOK_AUTH", "on")
 
@@ -620,7 +614,7 @@ async def transcribe(audio: bytes, mime: str, client: httpx.AsyncClient) -> str:
     ext = {"audio/mp4": "m4a", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/wav": "wav"}.get(mime, "m4a")
     files = {"file": (f"voice.{ext}", audio, mime)}
     data = {"model": WHISPER_MODEL}
-    # Заголовок ставится только при наличии ключа.
+    # Локальный сервер распознавания может принимать запросы без авторизации.
     headers = {"Authorization": f"Bearer {WHISPER_API_KEY}"} if WHISPER_API_KEY else {}
     r = await client.post(WHISPER_URL, files=files, data=data,
                           headers=headers, timeout=WHISPER_TIMEOUT)
@@ -802,8 +796,10 @@ async def post_retrying(client: httpx.AsyncClient, url: str, *, retry_transport:
 
 
 async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | None = None) -> str | None:
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        return "skipped: TG_BOT_TOKEN или TG_CHAT_ID не задан"
+    if not TG_BOT_TOKEN:
+        return "skipped: TG_BOT_TOKEN не задан"
+    if not TG_CHAT_ID:
+        return "skipped: TG_CHAT_ID не задан"
     # Запас под номер части «(123/123) ». Старые отправки продолжаются с теми же границами.
     parts = await asyncio.to_thread(_telegram_parts, text, d is not None and d.telegram_layout == 0)
     for i, part in enumerate(parts, 1):

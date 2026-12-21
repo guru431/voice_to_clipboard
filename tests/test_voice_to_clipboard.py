@@ -46,7 +46,7 @@ def config(monkeypatch, tmp_path):
     monkeypatch.setattr(vtc, "CLIPBOARD_TOKEN", "")
     monkeypatch.setattr(vtc, "CLIPBOARD_AUTH", "off")
     monkeypatch.setattr(vtc, "TG_BOT_TOKEN", "tg")
-    monkeypatch.setattr(vtc, "TG_CHAT_ID", "12345")
+    monkeypatch.setattr(vtc, "TG_CHAT_ID", "test-chat")
     monkeypatch.setattr(vtc, "RETRY_PAUSES", (0, 0))
     monkeypatch.setattr(vtc, "SHUTDOWN_GRACE", 5)
     vtc._history.clear()
@@ -1430,14 +1430,16 @@ def test_monotonic_sequence_survives_clock_regression_and_expiry(live, upstream,
     assert upstream.sent("clip")[0]["seq"] == live.get(f"/vtc/{later}").json()["seq"] == sequences[1] + 1
 
 
-def test_recent_retains_only_authenticated_metadata_and_reports_queue(live, upstream, monkeypatch):
+@pytest.mark.parametrize("telegram_setting", ["TG_BOT_TOKEN", "TG_CHAT_ID"])
+def test_recent_retains_only_authenticated_metadata_and_reports_queue(live, upstream, monkeypatch, telegram_setting):
     upstream.clip = lambda _req: httpx.Response(503)
     root = post_audio(live, path="/vtc?to=clipboard").json()["id"]
     version = live.post(f"/vtc/{root}/revise", json={"text": "секретный текст"}).json()["id"]
     settle(live)
-    monkeypatch.setattr(vtc, "TG_BOT_TOKEN", "")
+    monkeypatch.setattr(vtc, telegram_setting, "")
     skipped = post_audio(live, b"no telegram configured", path="/vtc?to=telegram").json()["id"]
     settle(live)
+    assert upstream.count("tg") == 0
     monkeypatch.setattr(vtc, "WEBHOOK_TOKEN", "hook")
     assert live.get("/vtc/recent").status_code == 401
     auth = {"Authorization": "Bearer hook"}
