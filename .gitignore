@@ -12,3 +12,9 @@ __pycache__/
 
 # локальные настройки Claude Code и claude-switch (.env — с ключами)
 .claude/
+
+# Project journals are kept in the private repository.
+FINDINGS*.md
+FINDINGS*.pdf
+IDEAS*.md
+IDEAS*.pdf
