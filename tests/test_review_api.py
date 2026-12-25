@@ -56,6 +56,9 @@ class Element {
     this.events = {};
     this.children = [];
   }
+  set value(v) { this._value = this.textarea ? v.replace(/\r\n?/g, '\n') : v; }
+  get value() { return this._value; }
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(type, fn) { this.events[type] = fn; }
   replaceChildren(...children) { this.children = children; }
   append(...children) { this.children.push(...children); }
@@ -65,17 +68,27 @@ class Element {
 }
 function setup(pathname = '/vtc/review') {
   const elements = new Map();
+  const html = fs.readFileSync(process.argv[2].replace(/js$/, 'html'), 'utf8');
+  for (const [tag, name, id] of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"[^>]*>/g)) {
+    const node = new Element();
+    node.textarea = name === 'textarea';
+    node.maxLength = Number(tag.match(/maxlength="(\d+)"/)?.[1] ?? -1);
+    node.hidden = tag.includes(' hidden');
+    elements.set(id, node);
+  }
+  elements.get('baseline').value = 'raw';
   const target = new Element('clipboard');
   target.checked = true;
   const context = vm.createContext({
     crypto: webcrypto,
-    URLSearchParams,
+    URLSearchParams, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+    addEventListener() {}, navigator: {},
     location: {pathname},
     history: {replaceState(_state, _title, path) { context.location.pathname = path; }},
     confirm: () => true,
     document: {
       getElementById(id) {
-        if (!elements.has(id)) elements.set(id, new Element());
+        assert.ok(elements.has(id), "Нет элемента в HTML " + id);
         return elements.get(id);
       },
       createElement() { return new Element(); },
@@ -218,10 +231,10 @@ def test_lost_revision_response_reuses_key_and_stage_error_opens_returned_id(run
     if (path === `/vtc/${A}/revise?to=`) {
       keys.push(headers['Idempotency-Key']);
       if (keys.length === 1) throw new Error('Соединение прервано');
-      return reply({id: B, stage: 'edit', error: 'редактор недоступен'}, 502);
+      return reply({id: B, stage: 'llm', error: 'редактор недоступен'}, 502);
     }
     if (path === `/vtc/${B}`) return reply(card(B, {
-      text: null, error: {stage: 'edit', detail: 'редактор недоступен'}
+      text: null, error: {stage: 'llm', detail: 'редактор недоступен'}
     }));
     throw new Error(`Unexpected request ${path}`);
   };
@@ -234,7 +247,7 @@ def test_lost_revision_response_reuses_key_and_stage_error_opens_returned_id(run
   assert.match(keys[0], /^[a-f0-9]{32}$/);
   assert.deepEqual(keys, [keys[0], keys[0]]);
   assert.equal(el('active-id').textContent, B);
-  assert.match(el('status').textContent, /edit: редактор недоступен/);
+  assert.match(el('status').textContent, /llm: редактор недоступен/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
@@ -247,7 +260,7 @@ def test_resend_uses_previewed_saved_message_and_destinations(run_review):
   const el = context.el;
   const confirmations = [], posts = [];
   let previous = card(A, {
-    text: null, error: {stage: 'edit', detail: 'нет ответа'},
+    text: null, error: {stage: 'llm', detail: 'нет ответа'},
     delivery: {telegram: 'uncertain'}, delivery_text: 'Распознано без редактуры\n<текст>',
     resend: {targets: ['telegram'], uncertain: true}
   });
@@ -265,7 +278,7 @@ def test_resend_uses_previewed_saved_message_and_destinations(run_review):
     throw new Error(`Unexpected request ${path}`);
   };
   await open(context, A);
-  assert.match(el('stage-error').textContent, /edit: нет ответа/);
+  assert.match(el('stage-error').textContent, /llm: нет ответа/);
   assert.equal(el('resend-text').textContent, previous.delivery_text);
   assert.match(el('resend-targets').textContent, /Telegram/);
   el('text').value = 'Новая правка';
@@ -381,5 +394,199 @@ def test_recent_own_versions_and_fragment_comparison(run_review):
   const repeated = 'a1'.repeat(499990);
   assert.equal(context.semanticDifferences(repeated + ' +5', repeated + ' −5').length, 1);
   assert.equal(context.semanticDifferences('встреча 12 декабря', 'встреча 12 января').length, 1);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_review_differences_and_undo(run_review):
+    run_review(r"""
+(async () => {
+  const ui = setup(), el = ui.el;
+  const cases = [
+    ['Итого 5. Следующий пункт.', 'Итого. Следующий пункт.'],
+    ['Перевести деньги.\n\nПроверить чек.', 'Перевести деньги 500.\n\nПроверить чек.'],
+    ['Нужно (платить), потом идти', 'Нужно (платить 5), потом идти'],
+    ['Температура -5°C', 'Температура –5°C'],
+    ['в июне', 'в июле'], ['в понедельник', 'в пятницу'], ['1 день', '1 год'],
+    ['5 тысяч рублей', '5 миллионов долларов'], ['10 евро', '10 долларов'],
+    ['невозможно', 'возможно'], ['никогда не ходит', 'всегда не ходит'],
+    ['--no-verify', '--verify'], ['v1.2.3', 'v1.2.4'], ['–5', '5'],
+  ];
+  el('comparison').open = true;
+  for (const [raw, text] of cases) {
+    ui.fetch = async path => path === '/vtc/' + A ? reply(card(A, {raw, text})) : reply({});
+    await open(ui, A);
+    assert.ok(!el('restore-fragment').disabled, raw);
+    el('restore-fragment').fire();
+    assert.equal(el('text').value, raw);
+    el('undo').fire();
+    assert.equal(el('text').value, text);
+  }
+  for (const pair of [['5-10', '5–10'], ['https://example.test/a.', 'https://example.test/a']]) {
+    assert.equal(ui.semanticDifferences(...pair).length, 0);
+  }
+  const long = 'слово '.repeat(60);
+  assert.equal(ui.semanticDifferences(long + 'платить 1 рубль', 'платить 2 рубля').length, 2);
+  assert.equal(ui.semanticDifferences('а '.repeat(2600), 'б '.repeat(2600)).length, 1);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_refresh_session_and_family(run_review):
+    run_review(r"""
+(async () => {
+  const ui = setup(), el = ui.el;
+  let count = 0;
+  ui.fetch = async path => {
+    if (path === '/vtc/recent') return reply({items: [{id:A}, {id:B,source:A}, {id:C,source:A}]});
+    if (path === '/vtc/' + A) return reply(card(A, count++ ? {raw:'a\r\nb', text:'новый'} :
+      {raw:null,text:null,state:'processing'}));
+    if (path === '/vtc/' + B) return reply(card(B, {source:A, text:'было 5'}));
+    if (path === '/vtc/' + C) return reply(card(C, {source:A, text:'стало 3'}));
+    if (path.includes('/revise')) return reply({id:C});
+    if (path.includes('/redo')) return reply({id:B,text:'другой 7'});
+    return reply({});
+  };
+  await open(ui,A);
+  assert.ok(el('save').disabled);
+  await el('refresh').fire();
+  assert.equal(el('text').value, 'новый');
+  assert.equal(ui.dirty('raw'), false);
+  el('baseline').value = B;
+  await el('baseline').fire('change');
+  assert.match(el('before').children[1].textContent,/5/);
+  await el('alternate').fire();
+  el('text').value = 'стало 3';
+  await el('save').fire();
+  assert.equal(el('baseline').value,'alternate');
+  el('text').value = 'черновик';
+  await el('refresh').fire();
+  assert.equal(el('text').value,'черновик');
+  ui.confirm = () => false;
+  el('versions').value = A;
+  await el('versions').fire('change');
+  assert.equal(el('versions').value,C);
+  ui.confirm = () => true;
+  el('clear').fire();
+  assert.equal(el('text').value,'');
+  assert.equal(ui.location.pathname,'/vtc/review');
+  el('did').value = 'https://host/vtc/' + A + '/review';
+  el('did').fire('input');
+  assert.equal(el('did').value,A);
+  el('token').value = 'ключ';
+  await assert.rejects(ui.api('/vtc/recent'),/ASCII/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+@pytest.mark.integration
+def test_chrome_review_against_fastapi(monkeypatch, tmp_path):
+    """Настоящие HTML и JS. Все запросы перехватываются до выхода в сеть."""
+    import re
+
+    from fastapi.testclient import TestClient
+
+    import voice_to_clipboard as vtc
+
+    browser = pytest.importorskip("playwright.sync_api")
+    for key, value in {
+        "STATE_PATH": tmp_path / "state.sqlite3", "DICTIONARY_PATH": tmp_path / "dictionary.md",
+        "DICTIONARY_WRITABLE": "on", "WEBHOOK_TOKEN": "web-test", "CLIPBOARD_TOKEN": "push-test",
+        "TG_BOT_TOKEN": "", "TG_CHAT_ID": "",
+    }.items():
+        monkeypatch.setattr(vtc, key, value)
+
+    async def hear(*args):
+        return "Не отправлять 5 рублей."
+
+    async def edit(*args):
+        return "Отправлять 50 рублей."
+
+    monkeypatch.setattr(vtc, "transcribe", hear)
+    monkeypatch.setattr(vtc, "edit_text", edit)
+    with TestClient(vtc.app) as client, browser.sync_playwright() as pw:
+        def serve(route):
+            request = route.request
+            if not request.url.startswith("https://voice.test/"):
+                return route.abort()
+            response = client.request(request.method, request.url.removeprefix("https://voice.test"),
+                                      content=request.post_data_buffer, headers=request.headers)
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        chrome = pw.chromium.launch(channel="chrome", headless=True,
+                                    args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"])
+        try:
+            page = chrome.new_page(viewport={"width": 390, "height": 844})
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.set_default_timeout(5000)
+            page.route("**/*", serve)
+            page.goto("https://voice.test/vtc/review")
+            page.fill("#token", "web-test")
+            page.click("#microphone summary")
+            page.click("#record")
+            browser.expect(page.locator("#record-time")).to_have_text(re.compile(r".+"))
+            page.click("#record")
+            page.wait_for_url("**/vtc/*/review")
+            page.click("#refresh")
+            browser.expect(page.locator("#text")).to_have_value(re.compile("50"))
+            assert page.locator("#warnings").is_visible()
+            page.click("#comparison summary")
+            page.click("#restore-fragment")
+            assert page.input_value("#text").startswith("Не ")
+            page.click("#undo")
+            page.fill("#text", "Проверка")
+            page.locator("#text").select_text()
+            page.click("#add-word")
+            browser.expect(page.locator("#status")).to_contain_text("словаре")
+            assert vtc.DICTIONARY_PATH.read_text(encoding="utf-8").strip() == "Проверка"
+            page.click("#save")
+            browser.expect(page.locator("#status")).to_contain_text("сохранена")
+            assert len(vtc._history) == 2
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            page.click("#clear")
+            assert page.input_value("#token") == "" and not page.is_visible("#editor")
+            assert not errors
+        finally:
+            chrome.close()
+
+
+def test_abort_reuses_key_and_new_request_drops_stale_recent_list(run_review):
+    run_review(r"""
+(async () => {
+  const ui = setup(), el = ui.el;
+  const keys = [];
+  let pending;
+  ui.fetch = async (path, {headers, signal}) => {
+    if (path === '/vtc/' + A) return reply(card(A));
+    if (path === '/vtc/' + B) return reply(card(B,{source:A,text:'new'}));
+    if (path === '/vtc/recent') return reply({items:[{id:A}]});
+    if (path === '/vtc/stats') return reply({});
+    if (path.includes('/revise')) {
+      keys.push(headers['Idempotency-Key']);
+      if (keys.length > 1) return reply({id:B});
+      return new Promise((resolve,reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    }
+    throw new Error(path);
+  };
+  await open(ui,A);
+  el('text').value = 'new';
+  const save = el('save').fire();
+  const original = ui.fetch;
+  ui.fetch = async path => path === '/vtc/recent' ? reply({items:[{id:C}]}) : reply({});
+  await ui.refreshRecent();
+  ui.fetch = async path => path === '/vtc/recent' ? new Promise(resolve => { pending = resolve; }) : reply({});
+  const recent = ui.refreshRecent();
+  el('abort').fire();
+  await save;
+  assert.match(el('status').textContent, /прервано/);
+  assert.deepEqual(el('recent-card').children.map(n => n.value), ['',A]);
+  pending(reply({items:[{id:B}]}));
+  await recent;
+  ui.fetch = original;
+  await el('save').fire();
+  assert.equal(keys.length,2);
+  assert.equal(keys[0],keys[1]);
+  assert.equal(el('active-id').textContent,B);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)

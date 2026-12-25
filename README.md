@@ -21,7 +21,7 @@
 
 ## Features
 
-Record a thought with **Shortcuts on iOS** or **Automate on Android**. The shortcut sends the audio to your server. For everyday notes, have the Windows listener copy the result and show a notification. For a message you want to check, save a draft first.
+Record directly on the HTTPS review page at `/vtc/review`. Open **Записать с микрофона** (Record from microphone), select a mode and start recording. The default is a draft with no delivery. You can also send audio with **Shortcuts on iOS** or **Automate on Android**.
 
 ### Choose how much to edit
 
@@ -36,7 +36,7 @@ Add names and technical terms to a private dictionary. The service reads it each
 
 ### Check the details before sending
 
-- Compare the transcript with the edited text or request a second version in another mode. The review page highlights changes to numbers, units, dates, negations and paths. Restore a single passage without losing your other edits.
+- Compare the transcript, earlier versions and alternate edits. Inspect changes to numbers, dates, negations and missing passages. Restore a fragment or undo the last replacement. With dictionary editing enabled, select a term and click **+ В словарь**.
 - Fix the transcript and run the editor again, or edit the final text directly. Saving creates a new version and keeps the original available in history.
 - Choose **Windows clipboard**, **Telegram**, **Markdown journal** or any combination. The journal appends a timestamped entry to a local file that can be part of a Nextcloud folder.
 
@@ -70,17 +70,17 @@ The meeting time changed from **18:30** to **18:00** in a draft. The comparison 
 
 ## Getting started
 
-The repository contains a **Debian service** and a **Windows listener**. You provide the model endpoints and configure the recording shortcut on your phone.
+The repository contains a **Debian service** and a **Windows listener**. You provide the model endpoints.
 
 | Component | Setup |
 | --- | --- |
-| Server | Python 3.13, FastAPI, systemd, local storage for SQLite and an HTTPS reverse proxy for `/vtc`. |
-| Models | The example uses GigaAM v3 for speech recognition and the `chat` role for editing through LiteLLM. Set your own transcription and chat completion URLs, models and credentials. |
-| Windows | Windows PowerShell, an interactive user session and a private network path from the server to port `8123`. |
+| Server | Python 3.11+, FastAPI, systemd, local storage for SQLite and an HTTPS reverse proxy for `/vtc`. |
+| Models | The template uses OpenAI-compatible endpoints at `127.0.0.1:8000` with `whisper-1` and `chat`. Supply your own addresses, models and credentials. |
+| Windows | Windows PowerShell 5.1, an interactive user session and a reverse SSH tunnel or WireGuard. |
 | Other destinations | For Telegram, supply a bot token and chat ID. For the journal, choose a writable Markdown file and allow its directory in the systemd unit. |
 
 1. Follow the [Debian installation guide](debian/README.md#деплой-на-debian) (in Russian). Replace the installation-specific addresses, paths and chat ID in the [settings template](debian/voice-to-clipboard.env.example). Set separate `WEBHOOK_TOKEN` and `CLIPBOARD_TOKEN` values. Keep the filled file in `/etc/voice_to_clipboard/` and check `GET /vtc/health` after startup.
-2. For Windows delivery, set the user's `CLIPBOARD_TOKEN` to the same clipboard token and `VTC_PENDING_URL` to your server's `/vtc/clipboard/pending` URL. Set `CLIPBOARD_URL` on the server to `http://<pc>:8123/clipboard/`. Restrict access to the server on a trusted network.
+2. Follow the [Windows setup guide](docs/operations.md#приёмник-на-work) to store `CLIPBOARD_TOKEN` and a separate `CLIPBOARD_PULL_TOKEN` with DPAPI. Set an HTTPS `VTC_PENDING_URL`. The server sends text to `http://127.0.0.1:8123/clipboard/` through a reverse SSH tunnel by default.
 3. Keep both PowerShell files together. Run [Voice_to_Clipboard_task.ps1](Voice_to_Clipboard_task.ps1) as administrator for the intended user, then start or restart the `Voice_to_Clipboard` task in that user's session. The installer also creates the Start menu shortcut.
 
 ### Try a draft first
@@ -101,6 +101,7 @@ Open the printed URL, enter the webhook token in **Токен доступа** a
 | Request | Result |
 | --- | --- |
 | `POST /vtc?mode=message&to=` | Save a draft for review. No delivery. |
+| `POST /vtc?wait=0&to=` | Accept audio for background processing and return a draft ID. |
 | `POST /vtc?to=clipboard` | Proofread and copy to Windows. |
 | `POST /vtc?to=clipboard,telegram` | Copy to Windows and send to Telegram. |
 | `POST /vtc` | **Omitting `to` selects all three destinations**, including the journal. |
@@ -121,14 +122,14 @@ flowchart LR
     API --> MD["Markdown journal"]
 ```
 
-**Data and privacy.** The service sends audio to the speech endpoint and text, including any dictionary entries, to the editor. It stores transcripts, versions and delivery progress in SQLite without saving audio. By default, completed history is limited to 100 entries or 24 hours, with separate protection for pending clipboard deliveries. Windows history, Telegram, the journal and model providers have their own retention policies.
+**Data and privacy.** The service sends audio to the speech endpoint and text, including any dictionary entries, to the editor. It stores transcripts, versions and delivery progress in SQLite without saving audio. By default, completed history is limited to 100 entries or 24 hours, with separate protection for pending clipboard deliveries. Windows history, Telegram, the journal and model providers have their own retention policies. With WHISPER_USE_DICTIONARY_PROMPT enabled, the speech endpoint also receives dictionary terms.
 
 ### Development
 
 Run the fast service tests from the repository root on Windows. Install Node.js 18 or later to include the review page tests.
 
 ```powershell
-py -3.13 -m venv .venv
+py -3 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements-dev.txt
 .venv\Scripts\python -m pytest -q
 ```

@@ -18,3 +18,18 @@ summary { cursor: pointer; }
 pre, #status { white-space: pre-wrap; overflow-wrap: anywhere; }
 #difference pre, #resend-text { max-height: 16rem; overflow: auto; }
 @media (max-width: 650px) { .texts { grid-template-columns: 1fr; } }
+
+.progress { position: sticky; bottom: 0; background: Canvas; padding-block: 8px; border-top: 1px solid GrayText; }
+.progress:has(#status:empty):has(#abort[hidden]) { display: none; }
+#elapsed, #record-time { font-variant-numeric: tabular-nums; }
+#warnings, #stage-error { border-inline-start: 4px solid #d88a21; padding-inline: 12px; }
+#metadata, #recent-status { font-size: .94rem; }
+button, select, summary { min-height: 44px; }
+summary { line-height: 44px; }
+fieldset label { padding-block: 10px; }
+@media (max-width: 650px) {
+  main { padding: 12px; }
+  textarea { height: 34vh; min-height: 10rem; }
+  .texts { gap: 4px; }
+  .progress { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+}
