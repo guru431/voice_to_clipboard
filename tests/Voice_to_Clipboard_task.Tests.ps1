@@ -19,6 +19,7 @@ Describe 'Voice_to_Clipboard_task' {
             $LiteralPath -eq [Environment]::GetFolderPath('CommonPrograms')
         }
         Mock Set-Acl { }
+        Mock Test-Path { [IO.Directory]::Exists($LiteralPath) -or [IO.File]::Exists($LiteralPath) }
         Mock Test-Path { $true } -ParameterFilter { "$LiteralPath" -like 'Registry::HKEY_USERS*' }
         $script:shortcutPath = Join-Path $programs 'Вернуть диктовку.lnk'
         $script:shortcut = [pscustomobject]@{ TargetPath = ''; Arguments = ''; Description = ''; Path = $shortcutPath }
