@@ -7,38 +7,79 @@
 
 | Компонент | Размещение и роль |
 | --- | --- |
-| [Сервис FastAPI](../debian/voice_to_clipboard.py) | debian `voice.example.test`, `/opt/voice_to_clipboard/`, порт `43171`. [Unit](../debian/voice-to-clipboard.service) запускает uvicorn от `www-data`. |
+| [Сервис FastAPI](../debian/voice_to_clipboard.py) | debian `voice.example.test`, `/opt/voice_to_clipboard/`, порт `43171`. [Unit](../debian/voice-to-clipboard.service) запускает один процесс uvicorn от `vtc`. |
 | [Страница проверки](../debian/review.html) | `/vtc/review` и `/vtc/<id>/review`, логика в [review.js](../debian/review.js), стили в [review.css](../debian/review.css). |
-| [Слушатель](../Voice_to_Clipboard.ps1) | Windows `clipboard.example.test`, `%UserProfile%\Voice_to_Clipboard.ps1`, `:8123/clipboard/`. Принимает текст и забирает отложенную очередь. |
+| [Слушатель](../Voice_to_Clipboard.ps1) | Windows `clipboard.example.test`, `%ProgramFiles%\Voice_to_Clipboard\Voice_to_Clipboard.ps1`, `127.0.0.1:8123/clipboard/`. Принимает текст и забирает отложенную очередь. |
 | [Установщик](../Voice_to_Clipboard_task.ps1) | Регистрирует задачу `Voice_to_Clipboard`, резервирует префикс HTTP для её пользователя и ставит ярлык «Вернуть диктовку». |
 
 ## Приёмник на work
 
-Оба скрипта положите рядом и запустите установщик в повышенном Windows PowerShell.
-Задайте `CLIPBOARD_TOKEN` в окружении пользователя Windows
-с тем же значением, что на debian. `VTC_PENDING_URL` задаёт полный адрес `/vtc/clipboard/pending`.
-Обновление требует утверждённой версии скриптов и разрешения на работу с задачей.
+Для ПК с реестром задач пакета `~/.claude/cron/` используйте его `registry.yaml` и `cron/admin/sync.cmd`
+для регистрации и обновления задач. Установщик ниже предназначен для самостоятельного ПК.
+Сверьте оба скрипта с выбранной версией. Поместите их рядом в защищённый каталог.
+В обычном Windows PowerShell 5.1 от имени пользователя задайте HTTPS-адрес очереди и сохраните
+токены. Каждый вызов `-SetToken` запрашивает значение без отображения на экране.
 
 ```powershell
-# На Windows, из каталога с обоими скриптами.
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Voice_to_Clipboard_task.ps1 -User 'COMPUTER\username'
-# При первом запуске достаточно Start-ScheduledTask. При обновлении остановите старый экземпляр.
-Stop-ScheduledTask -TaskPath '\' -TaskName Voice_to_Clipboard
-Start-ScheduledTask -TaskPath '\' -TaskName Voice_to_Clipboard
+[Environment]::SetEnvironmentVariable('VTC_PENDING_URL', 'https://voice.example.test/vtc/clipboard/pending', 'User')
+.\Voice_to_Clipboard.ps1 -SetToken
+.\Voice_to_Clipboard.ps1 -SetToken -Pull
+```
+
+Первый токен соответствует `CLIPBOARD_TOKEN`, второй — `CLIPBOARD_PULL_TOKEN`.
+Если отдельного ключа для очереди на сервере нет, пропустите вторую команду с `-Pull`.
+Файлы `token.dpapi` и `pull.dpapi` в `%LocalAppData%\Voice_to_Clipboard` защищены DPAPI
+текущего пользователя и имеют приоритет над одноимёнными переменными токенов. После перехода
+удалите старые переменные токенов. Любая программа в том же сеансе пользователя может получить
+доступ к его данным. При изменении переменных войдите в сеанс заново.
+
+По умолчанию слушатель привязан к `127.0.0.1`. Для обратного туннеля из Windows в Debian
+используйте отдельную учётную запись SSH с правом обратной переадресации только на loopback,
+проверив ключ сервера. Поддерживайте SSH-соединение во время работы.
+
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R 127.0.0.1:8123:127.0.0.1:8123 tunnel@voice.example.test
+```
+
+На Debian задайте `CLIPBOARD_URL=http://127.0.0.1:8123/clipboard/`. HTTP остаётся на loopback
+с обеих сторон. В повышенном Windows PowerShell выполните установку с указанием целевого пользователя.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Voice_to_Clipboard_task.ps1 -User 'COMPUTER\username' -Restart
 Get-ScheduledTask -TaskPath '\' -TaskName Voice_to_Clipboard | Select-Object State, Principal, Actions
 ```
 
-Проверьте `Interactive` / `Limited`, запуск в сеансе пользователя и совпадение файла в профиле
-с версией, которую выложили. Повышение при установке нужно для настройки URLACL
-`http://+:8123/clipboard/` на SID, задача запускается при входе, скрыто и без пароля. Для миграции
-старой задачи с `Highest` и после обновления установщика запускайте его заново. Запуск в session 0
-лишает пользователя буфера и уведомлений. Для отката используйте оба скрипта выбранной версии и
-повторите проверки задачи. Существующая история остаётся в профиле.
+Для WireGuard укажите внутренний IPv4 Windows через `-ListenHost 10.77.0.2` и адрес Debian
+через `-AllowFromIp 10.77.0.1`. Этот параметр добавляет входящее правило TCP 8123 для двух адресов.
+На Debian используйте `http://10.77.0.2:8123/clipboard/` через туннель. Проверьте прежние
+широкие правила брандмауэра и старую резервацию через `netsh http show urlacl`. Уберите
+только подтверждённые устаревшие разрешения своего слушателя. Не открывайте порт в обычной LAN.
 
-Ярлык «Вернуть диктовку» вызывает слушатель с `-Restore`. История хранится в
-`%LocalAppData%\Voice_to_Clipboard\history.json`, граница порядка записей — в `history.json.seq`.
-Слушатель читает очередь с Bearer `CLIPBOARD_TOKEN` и подтверждает запись после атомарного сохранения.
-Поведение очереди и идентификатора `seq` описано в [API для клиентов](../debian/README.md#api-для-клиентов).
+Проверьте `Interactive`, `Limited` и SID пользователя в задаче. Каталог приложения доступен
+пользователям для чтения и запуска. Ярлык «Вернуть диктовку» находится в общем меню «Пуск».
+Старые ярлык и копию скрипта из профиля после проверки обновления уберите от имени пользователя.
+При конфликте разрешений HTTP сначала разберите существующую резервацию.
+Только `-Force` разрешает заменить её целиком. Старую задачу с паролем мигрируйте отдельно,
+поскольку XML не содержит пароль. Для обычного отката установите оба скрипта предыдущей версии
+и восстановите совместимые сетевые настройки.
+
+`-Restart` проверяет настройки, останавливает прежнюю задачу, ждёт `Ready` и освобождения
+адреса, а после запуска ожидает HTTP 405 на GET по адресу слушателя. Если пользователь не вошёл,
+задача стартует при следующем входе. После аварийного выхода предусмотрено до трёх перезапусков
+с интервалом в минуту. Диагностика без текста диктовок находится в `listener.log`,
+предыдущий файл — `listener.log.1` (ротация при 256 КиБ).
+
+Слушатель принимает JSON с положительным целым `seq` в микросекундах до 2100 года.
+При необходимости старого локального клиента `VTC_ALLOW_LEGACY=on` разрешает `text/plain`
+и JSON без номера только на loopback. У таких записей нет защиты порядка.
+Опрос очереди по HTTPS идёт при входе, пробуждении и раз в пять минут. После сбоя сети
+на старте предусмотрены повторы с паузами 5, 15 и 30 секунд.
+
+История `history.json`, граница `history.json.seq` и тихий режим `history.json.quiet`
+лежат рядом с журналом. Повреждённые файлы сохраняются как `*.corrupt.<время>`.
+При восстановлении проверяйте их как личные данные. Окно `-Restore` поддерживает поиск,
+предпросмотр, Enter, двойной щелчок и отметку записей прочитанными без изменения буфера.
+Подробности в [описании API](../debian/README.md#api-для-клиентов).
 
 ## Мобильные клиенты
 
@@ -49,6 +90,7 @@ Get-ScheduledTask -TaskPath '\' -TaskName Voice_to_Clipboard | Select-Object Sta
   тело «Файл» = «Записанное аудио». Если файл не передан, API отвечает `400` «пустое тело запроса»,
   в журнале появляется `reject` с метаданными запроса.
 - Android Automate. Запись в `Automate/recording.m4a` → HTTP POST с `Content-Type: audio/mp4`.
+- Для длительной записи добавьте `?wait=0` и сохраняйте один `Idempotency-Key` на запись. Ответ `202` содержит `id`. Откройте `/vtc/<id>/review` и обновите статус.
 - Экспорты с токеном храните вне Git. [.gitignore](../.gitignore) исключает оба формата.
 
 Для новой настройки начните с [черновика без отправки](../README.ru.md#первая-диктовка-без-отправки).
@@ -57,10 +99,10 @@ Get-ScheduledTask -TaskPath '\' -TaskName Voice_to_Clipboard | Select-Object Sta
 
 Настройте URL и модель распознавания (`WHISPER_URL`, `WHISPER_MODEL`) и редактор (`LLM_URL`,
 `LLM_MODEL`). Если один шлюз принимает оба запроса с одним ключом, достаточно `LLM_API_KEY`.
-Для отдельного ключа распознавания задайте `WHISPER_API_KEY`.
+Для другого origin укажите `WHISPER_API_KEY` отдельно. Явно пустая строка отключает авторизацию ASR.
 
 Для Telegram задайте `TG_BOT_TOKEN` и `TG_CHAT_ID`. Для журнала NextCloud укажите доступный
-на запись путь в `NOTES_FILE` и разрешите этот каталог в drop-in systemd.
+на запись файл в `NOTES_FILE` и настройте точечный доступ через ACL и `ReadWritePaths`.
 
 ## История проекта
 

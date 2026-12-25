@@ -5,7 +5,8 @@
 # диктовку» в меню «Пуск», его ставит Voice_to_Clipboard_task.ps1).
 # Тесты (tests/Voice_to_Clipboard.Tests.ps1) dot-source'ят файл ради функций: тогда слушатель
 # не запускается.
-param([switch]$Restore)
+param([switch]$Restore, [switch]$SetToken, [switch]$Pull,
+      [string]$ListenHost = '127.0.0.1')
 $dotSourced = $MyInvocation.InvocationName -eq '.'
 
 $port = 8123
@@ -25,8 +26,38 @@ $autoApplyMaxAgeS = 600
 $historyPath = Join-Path $env:LOCALAPPDATA 'Voice_to_Clipboard\history.json'
 $historyMax = 20
 
-# HtmlEncode без зависимости от System.Web
+$logPath = Join-Path (Split-Path -Parent $historyPath) 'listener.log'
+$script:corruptNotice = $false
+$script:toastId = 'VoiceToClipboard'
+$script:pendingClient = $null
+Add-Type -AssemblyName System.Net.Http
+
+function Write-Log([string]$Message) {
+    try {
+        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $logPath))
+        if ([IO.File]::Exists($logPath) -and ([IO.FileInfo]$logPath).Length -gt 256KB) {
+            Move-Item -LiteralPath $logPath -Destination "$logPath.1" -Force -ErrorAction Stop
+        }
+        [IO.File]::AppendAllText($logPath, ((Get-Date).ToString('s') + " $Message" + [Environment]::NewLine))
+    } catch { Write-Warning 'Не удалось записать listener.log' }
+}
+
+function Move-Corrupt([string]$Path) {
+    [IO.File]::Move($Path, "$Path.corrupt.$([DateTime]::UtcNow.Ticks)")
+    Write-Log "Повреждён файл $([IO.Path]::GetFileName($Path)), сохранена копия."
+    $script:corruptNotice = $true
+}
+
+function Show-CorruptNotice {
+    if ($script:corruptNotice) {
+        $script:corruptNotice = $false
+        $null = Show-ToastSafe 'Восстановление истории' 'Повреждённый файл сохранён с пометкой corrupt. См. listener.log.'
+    }
+}
+
 function Escape-XmlText([string]$s) {
+    if ($s.Length -gt 250) { $s = $s.Substring(0, 249) + '…' }
+    $s = $s -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]', ''
     $s -replace '&','&amp;' -replace '<','&lt;' -replace '>','&gt;' -replace '"','&quot;' -replace "'","&apos;"
 }
 
@@ -65,38 +96,68 @@ function Read-Body($Request, [long]$MaxBytes, [int]$TimeoutMs) {
 
 # Тело — JSON {"message" (или "text"): строка, "seq": целое} либо text/plain. Прочее — 400/415,
 # и ничего не копируется: прежний «fallback» клал в буфер весь JSON.
-function Get-Dictation([string]$ContentType, [byte[]]$Bytes) {
-    $body = [Text.Encoding]::UTF8.GetString($Bytes)
+function Test-ServerSeq($Seq) {
+    ($Seq -is [int] -or $Seq -is [long]) -and $Seq -gt 0 -and $Seq -lt 4102444800000000L
+}
+
+function Get-Dictation([string]$ContentType, [byte[]]$Bytes, [switch]$AllowLegacy) {
+    try { $body = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes) }
+    catch { return @{ Status = 400; Error = 'invalid UTF-8' } }
     if (-not $body.Trim()) { return @{ Status = 400; Error = 'empty body' } }
     $type = $ContentType.Split(';')[0].Trim().ToLowerInvariant()
-    if ($type -eq 'text/plain') { return @{ Status = 200; Text = $body; Seq = $null; Id = $null } }
+    if ($AllowLegacy -and $type -eq 'text/plain') { return @{ Status = 200; Text = $body; Seq = $null; Id = $null } }
     if ($type -ne 'application/json') { return @{ Status = 415; Error = "unsupported content-type '$type'" } }
     try { $json = $body | ConvertFrom-Json } catch { return @{ Status = 400; Error = 'bad json' } }
     if ($json -isnot [System.Management.Automation.PSCustomObject]) { return @{ Status = 400; Error = 'json object expected' } }
     if ($null -ne $json.message) { $text = $json.message } else { $text = $json.text }
     if ($text -isnot [string] -or -not $text.Trim()) { return @{ Status = 400; Error = "'message' must be a non-empty string" } }
     $seq = $json.seq
-    if ($null -ne $seq -and $seq -isnot [int] -and $seq -isnot [long]) { return @{ Status = 400; Error = "'seq' must be an integer" } }
+    if (-not (Test-ServerSeq $seq) -and -not ($AllowLegacy -and $null -eq $seq)) {
+        return @{ Status = 400; Error = 'invalid seq' }
+    }
     @{ Status = 200; Text = $text; Seq = $seq; Id = [string]$json.id }
 }
 
-function Read-History([string]$Path, [switch]$Strict) {
-    if (-not (Test-Path -LiteralPath $Path)) { return @() }
-    try { @(([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json).items) }
-    catch { if ($Strict) { throw }; Write-Host "История не читается: $($_.Exception.Message)" -ForegroundColor Yellow; @() }
+function Read-History([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) { return }
+    $raw = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+    try {
+        $json = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        if ($json.items -isnot [array]) { throw 'invalid history' }
+        $items = @($json.items | Where-Object { $null -ne $_ -and $_.text -is [string] -and $_.text.Trim() })
+        foreach ($item in $items) {
+            if ($null -ne $item.serverSeq -and -not (Test-ServerSeq $item.serverSeq)) { throw 'invalid seq' }
+            $null = [long]$item.seq
+        }
+        $items
+    } catch { Move-Corrupt $Path }
+}
+
+function Read-Counter([string]$Path, [long]$Limit) {
+    if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) { return 0L }
+    $raw = [IO.File]::ReadAllText($Path)
+    $value = 0L
+    if ($raw -notmatch '^[0-9]+$' -or -not [long]::TryParse($raw, [ref]$value) -or $value -ge $Limit) {
+        Move-Corrupt $Path
+        return 0L
+    }
+    $value
 }
 
 function Write-LocalFile([string]$Path, [string]$Text) {
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
     try {
+        $tmp = "$Path.$([guid]::NewGuid()).tmp"
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
         for ($attempt = 1; ; $attempt++) {
             try {
-                [IO.File]::WriteAllText("$Path.tmp", $Text, (New-Object Text.UTF8Encoding $false))
-                if ([IO.File]::Exists($Path)) { [IO.File]::Replace("$Path.tmp", $Path, [NullString]::Value) }
-                else { [IO.File]::Move("$Path.tmp", $Path) }
+                $fs = [IO.File]::Open($tmp, 'Create', 'Write', 'None')
+                try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
+                else { [IO.File]::Move($tmp, $Path) }
                 break
-            } catch [IO.IOException] {
+            } catch [IO.IOException], [UnauthorizedAccessException] {
                 # Windows can briefly refuse replacement (sharing violation / error 1175).
                 # Recreate the temporary file on retry; a persistent failure still propagates.
                 if ($attempt -ge 3) { throw }
@@ -104,7 +165,7 @@ function Write-LocalFile([string]$Path, [string]$Text) {
             }
         }
     } finally {
-        if ([IO.File]::Exists("$Path.tmp")) { Remove-Item -LiteralPath "$Path.tmp" -ErrorAction SilentlyContinue }
+        if ([IO.File]::Exists($tmp)) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
     }
 }
 
@@ -116,7 +177,7 @@ function Invoke-HistoryLock([string]$Path, [scriptblock]$Action) {
     $mutex = New-Object Threading.Mutex($false, "Local\VoiceHistory-$key")
     $held = $false
     try {
-        try { $held = $mutex.WaitOne(2000) }
+        try { $held = $mutex.WaitOne(6000) }
         catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { throw 'History is busy' }
         & $Action
@@ -128,6 +189,9 @@ function Invoke-HistoryLock([string]$Path, [scriptblock]$Action) {
 
 # Не больше $Max прочитанных; непрочитанные сохраняются до явного выбора пользователя.
 function Save-History([string]$Path, [object[]]$Items, [int]$Max) {
+    if (@($Items | Where-Object { $_.unread }).Count -gt 2000) {
+        throw 'Слишком много непрочитанных записей. Откройте «Вернуть диктовку».'
+    }
     $read = 0
     $keep = @($Items | Sort-Object { [long]$_.seq } -Descending |
         Where-Object { if ($_.unread) { $true } else { $read++; $read -le $Max } })
@@ -138,18 +202,14 @@ function Add-History([string]$Path, [object[]]$Items, [int]$Max) {
     Invoke-HistoryLock $Path {
         # Прежняя запись сохраняет признаки непрочтения и применения при повторном POST/импорте.
         $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-        $merged = @(@(Read-History $Path -Strict) + $Items |
+        $merged = @(@(Read-History $Path) + $Items |
             Where-Object { -not $_.id -or $seen.Add([string]$_.id) })
         Save-History $Path $merged $Max
     }
 }
 
 function Get-SavedSeq([string]$Path, [object[]]$Items) {
-    $last = [long]0
-    if ([IO.File]::Exists("$Path.seq")) {
-        $last = [long][IO.File]::ReadAllText("$Path.seq")
-        if ($last -lt 0) { throw 'Invalid persisted seq' }
-    }
+    $last = Read-Counter "$Path.seq" 4102444800000000L
     # У старых записей происхождения нет; прежний слушатель сохранял серверный номер в .seq.
     foreach ($item in $Items) {
         if ($item.applied -and [long]$item.serverSeq -gt $last) { $last = [long]$item.serverSeq }
@@ -158,18 +218,24 @@ function Get-SavedSeq([string]$Path, [object[]]$Items) {
 }
 
 function New-ListenerState([string]$Path, [int]$Max) {
-    @{ LastSeq = Get-SavedSeq $Path @(Read-History $Path); HistoryPath = $Path; HistoryMax = $Max }
+    Invoke-HistoryLock $Path {
+        @{ LastSeq = Get-SavedSeq $Path @(Read-History $Path); HistoryPath = $Path; HistoryMax = $Max }
+    }
 }
 
 function Save-LastSeq([hashtable]$State, [long]$Seq) {
-    $State.LastSeq = [Math]::Max([long]$State.LastSeq, $Seq)
-    Write-LocalFile "$($State.HistoryPath).seq" ([string]$State.LastSeq)
+    $last = [Math]::Max([long]$State.LastSeq, $Seq)
+    Write-LocalFile "$($State.HistoryPath).seq" ([string]$last)
+    $State.LastSeq = $last
+}
+
+function Save-AppliedSeq($State, $Seq) {
+    if ($null -eq $Seq) { return }
+    try { Save-LastSeq $State $Seq } catch { Write-Log 'Не удалось записать .seq, граница сохранена в истории' }
 }
 
 function Test-Quiet([string]$Path) {
-    if (-not [IO.File]::Exists("$Path.quiet")) { return $false }
-    $until = [long][IO.File]::ReadAllText("$Path.quiet")
-    $until -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    (Read-Counter "$Path.quiet" 4102444800L) -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 }
 
 function Set-Quiet([string]$Path, [bool]$Enabled) {
@@ -194,6 +260,16 @@ function Set-ClipboardText([string]$Text, [int]$Attempts = 3) {
 # Для уведомлений — BurntToast (если установлен) или встроенный toast (Windows 10/11/Server 2019+).
 function Initialize-Toast {
     try {
+        $appKey = 'HKCU:\Software\Classes\AppUserModelId\VoiceToClipboard'
+        if (-not (Test-Path -LiteralPath $appKey)) {
+            $null = New-Item -Path $appKey -Force -ErrorAction Stop
+        }
+        Set-ItemProperty -LiteralPath $appKey -Name DisplayName -Value 'Voice to Clipboard' -ErrorAction Stop
+    } catch {
+        $script:toastId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        Write-Log 'Не удалось зарегистрировать идентификатор уведомлений'
+    }
+    try {
         # Один раз (от имени администратора или текущего пользователя)
         # Install-Module BurntToast -Scope CurrentUser
         Import-Module BurntToast -ErrorAction Stop
@@ -214,13 +290,13 @@ function Show-Toast([string]$Title, [string]$Text) {
     $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
     $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$(Escape-XmlText $Title)</text><text>$(Escape-XmlText $Text)</text></binding></visual></toast>")
     $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ClipboardServer').Show($toast)
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($script:toastId).Show($toast)
 }
 
 # Уведомление — только сообщение пользователю: его сбой журналируется и не трогает буфер.
 function Show-ToastSafe([string]$Title, [string]$Text) {
     try { Show-Toast $Title $Text; $true }
-    catch { Write-Host "Toast не показан: $($_.Exception.Message)" -ForegroundColor Yellow; $false }
+    catch { Write-Log 'Не удалось показать уведомление'; $false }
 }
 
 # $State.LastSeq — seq последней записанной диктовки. Поздно доставленная более ранняя (seq
@@ -229,7 +305,7 @@ function Invoke-Dictation([hashtable]$Dictation, [hashtable]$State) {
     $result = @{ ok = $false; applied = $false }
     try {
         Invoke-HistoryLock $State.HistoryPath {
-            $items = @(Read-History $State.HistoryPath -Strict)
+            $items = @(Read-History $State.HistoryPath)
             $existing = $items | Where-Object { $Dictation.Id -and $_.id -ceq $Dictation.Id } | Select-Object -First 1
             if ($existing) {
                 $result.applied = [bool]$existing.applied
@@ -251,27 +327,26 @@ function Invoke-Dictation([hashtable]$Dictation, [hashtable]$State) {
                 Save-History $State.HistoryPath ($items + $entry) $State.HistoryMax
                 $result.reason = $entry.reason
                 if (-not $quiet) {
-                    Write-Host "Устаревшая диктовка seq=$seq (последняя $($State.LastSeq)): сохранена в истории" -ForegroundColor Yellow
-                    $null = Show-ToastSafe 'Устаревшая диктовка — буфер не изменён' $text
+                    $result.title = 'Устаревшая диктовка — буфер не изменён'
                 }
             } else {
                 Set-ClipboardText $text
                 $result.applied = $true
                 $entry.applied = $true
-                # Обе записи полезны при сбое: .seq хранит границу после вытеснения из истории.
-                try {
-                    if ($null -ne $seq) { Save-LastSeq $State $seq }
-                } finally {
-                    Save-History $State.HistoryPath ($items + $entry) $State.HistoryMax
-                }
-                $result.toast = Show-ToastSafe 'В буфере обмена:' $text
+                Save-History $State.HistoryPath ($items + $entry) $State.HistoryMax
+                Save-AppliedSeq $State $seq
+                $result.title = 'В буфере обмена:'
             }
             $result.ok = $true
         }
     } catch {
-        Write-Host "Диктовка не подтверждена: $($_.Exception.Message)" -ForegroundColor Red
-        $result.error = $_.Exception.Message
+        Write-Log "Диктовка не подтверждена ($($_.Exception.GetType().Name))"
+        $result.error = 'clipboard or history unavailable'
         return @{ Status = 503; Body = $result }
+    }
+    if ($result.title) {
+        $result.toast = Show-ToastSafe $result.title $Dictation.Text
+        $result.Remove('title')
     }
     @{ Status = 200; Body = $result }
 }
@@ -291,24 +366,24 @@ function Invoke-Request($Request, $Response, [hashtable]$Config, [hashtable]$Sta
         return
     }
     if ($Config.ExpectedAuth -and -not (Test-Bearer $Request.Headers['Authorization'] $Config.ExpectedAuth)) {
-        Write-Host "401 unauthorized (bad/no bearer)" -ForegroundColor Yellow
+        Write-Log '401 unauthorized'
         Send-Json $Response 401 @{ ok = $false; error = 'unauthorized' }
         return
     }
     $read = Read-Body $Request $Config.MaxBytes $Config.TimeoutMs
     if ($read.Status -eq 408) {
-        Write-Host "408: тело не пришло за $($Config.TimeoutMs) мс — соединение оборвано" -ForegroundColor Yellow
+        Write-Log '408 timeout'
         $Response.Abort()
         return
     }
     if ($read.Status -eq 413) {
-        Write-Host "413 payload too large (limit $($Config.MaxBytes) bytes)" -ForegroundColor Yellow
+        Write-Log '413 request too large'
         Send-Json $Response 413 @{ ok = $false; error = 'payload too large' }
         return
     }
-    $dictation = Get-Dictation $Request.ContentType $read.Bytes
+    $dictation = Get-Dictation $Request.ContentType $read.Bytes -AllowLegacy:([bool]$Config.AllowLegacy)
     if ($dictation.Status -ne 200) {
-        Write-Host "$($dictation.Status) $($dictation.Error)" -ForegroundColor Yellow
+        Write-Log "Некорректная диктовка $($dictation.Status)"
         Send-Json $Response $dictation.Status @{ ok = $false; error = $dictation.Error }
         return
     }
@@ -316,36 +391,89 @@ function Invoke-Request($Request, $Response, [hashtable]$Config, [hashtable]$Sta
     Send-Json $Response $result.Status $result.Body
 }
 
-# Ответ сервиса — UTF-8 без charset в Content-Type: Invoke-RestMethod в PS 5.1 прочёл бы его
-# как ISO-8859-1, поэтому тело декодируется явно.
-function Get-Pending([string]$Url, [string]$Auth) {
-    $headers = @{}
-    if ($Auth) { $headers.Authorization = $Auth }
-    $r = Invoke-WebRequest -Uri $Url -Headers $headers -TimeoutSec 10 -UseBasicParsing
-    @(([Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) | ConvertFrom-Json).items)
+function Assert-PendingUrl([string]$Url) {
+    $uri = [Uri]$Url
+    if (-not $uri.IsAbsoluteUri -or $uri.UserInfo -or $uri.Fragment -or $uri.Query -or
+        ($uri.Scheme -ne 'https' -and -not ($uri.Scheme -eq 'http' -and $uri.IsLoopback))) {
+        throw 'VTC_PENDING_URL должен использовать HTTPS или локальный HTTP без параметров'
+    }
 }
 
-# Подтверждение сервису: записанное в историю он больше не отдаёт.
-function Confirm-Pending([string]$Url, [string]$Auth, [string[]]$Ids) {
-    $headers = @{}
-    if ($Auth) { $headers.Authorization = $Auth }
-    $null = Invoke-WebRequest -Uri "${Url}?ids=$($Ids -join ',')" -Method Delete -Headers $headers -TimeoutSec 10 -UseBasicParsing
+function Start-PendingRequest([string]$Url, [string]$Auth, [string]$Method, [bool]$Quiet) {
+    if (-not $script:pendingClient) {
+        if ([Net.ServicePointManager]::SecurityProtocol -ne [Net.SecurityProtocolType]::SystemDefault) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $handler.UseCookies = $false
+        $script:pendingClient = [Net.Http.HttpClient]::new($handler)
+        $script:pendingClient.Timeout = [TimeSpan]::FromSeconds(5)
+        $script:pendingClient.MaxResponseContentBufferSize = 32MB
+    }
+    $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method), $Url)
+    if ($Auth) { $request.Headers.Add('Authorization', $Auth) }
+    $request.Headers.Add('X-VTC-Quiet', [string][int]$Quiet)
+    @{ Request = $request; Task = $script:pendingClient.SendAsync($request); Method = $Method }
+}
+
+function Receive-PendingResponse($Operation) {
+    try {
+        $response = $Operation.Task.GetAwaiter().GetResult()
+        $null = $response.EnsureSuccessStatusCode()
+        if ($Operation.Method -eq 'GET') {
+            $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            return [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+        }
+    } finally {
+        if ($response) { $response.Dispose() }
+        $Operation.Request.Dispose()
+    }
+}
+
+function Get-Pending([string]$Url, [string]$Auth, $Operation) {
+    Assert-PendingUrl $Url
+    if (-not $Operation) { $Operation = Start-PendingRequest $Url $Auth GET }
+    $json = ConvertFrom-Json -InputObject (Receive-PendingResponse $Operation) -ErrorAction Stop
+    if (-not $json.PSObject.Properties['items'] -or $json.items -isnot [array]) { throw 'invalid pending response' }
+    foreach ($item in $json.items) {
+        if ($item.id -is [string] -and $item.id -cmatch '^[a-f0-9]{12}$' -and
+            $item.text -is [string] -and $item.text.Trim() -and (Test-ServerSeq $item.seq) -and
+            ($item.age_s -is [int] -or $item.age_s -is [long]) -and $item.age_s -ge 0) { $item }
+    }
+}
+
+function Confirm-Pending([string]$Url, [string]$Auth, [string[]]$Ids, $Queue) {
+    Assert-PendingUrl $Url
+    for ($i = 0; $i -lt $Ids.Count; $i += 50) {
+        $end = [Math]::Min($i + 49, $Ids.Count - 1)
+        $batch = $Ids[$i..$end] | ForEach-Object { [Uri]::EscapeDataString($_) }
+        $address = "{0}?ids={1}" -f $Url, ($batch -join ',')
+        if ($null -ne $Queue) { $Queue.Enqueue($address) }
+        else { Receive-PendingResponse (Start-PendingRequest $address $Auth DELETE) }
+    }
 }
 
 # Диктовки, не дошедшие до буфера, пока слушатель не работал (work выключен, пользователь не
 # вошёл), — в историю. С -AutoApply (только при старте) самая свежая из них идёт и в буфер, если
 # она моложе $MaxAgeS и новее последней записанной; остальное достаёт «Вернуть диктовку».
 # Записанное в историю подтверждается сервису; без подтверждения он отдаст его снова.
-function Sync-Pending([string]$Url, [string]$Auth, [hashtable]$State, [switch]$AutoApply, [int]$MaxAgeS = 600) {
+function Sync-Pending([string]$Url, [string]$Auth, [hashtable]$State, [switch]$AutoApply, [int]$MaxAgeS = 600,
+                      $Operation, $Queue) {
     if (-not $Url) { return }
-    try { $all = @(Get-Pending $Url $Auth) }
-    catch { Write-Host "Очередь недоставленного недоступна: $($_.Exception.Message)" -ForegroundColor Yellow; return }
+    $notice = @{}
+    try { $all = @(Get-Pending $Url $Auth $Operation) }
+    catch {
+        Write-Log "Очередь недоступна ($($_.Exception.GetType().Name))"
+        if ($Operation) { throw }
+        return
+    }
     if ($all.Count -eq 0) { return }
     # Уже записанные в историю (прежнее подтверждение не дошло, или диктовка дошла напрямую, а
     # потерялся ответ слушателя) только подтверждаются — без буфера и уведомления.
     try {
         Invoke-HistoryLock $State.HistoryPath {
-            $previous = @(Read-History $State.HistoryPath -Strict)
+            $previous = @(Read-History $State.HistoryPath)
             $known = @($previous | ForEach-Object { [string]$_.id })
             $items = @($all | Where-Object { $known -cnotcontains [string]$_.id })
             if ($items.Count -eq 0) { return }
@@ -364,38 +492,53 @@ function Sync-Pending([string]$Url, [string]$Auth, [hashtable]$State, [switch]$A
                     Set-ClipboardText $newest.text
                     $applied = $true
                     Set-SavedApplied $State $newest.id ([long]$newest.seq)
-                } catch { Write-Host "Применение диктовки: $($_.Exception.Message)" -ForegroundColor Red }
+                } catch { Write-Log 'Не удалось применить запись из очереди' }
             }
-            Write-Host "Из очереди: $($items.Count), в буфер: $applied"
+            Write-Log "Из очереди получено $($items.Count), в буфер $applied"
             $rest = $items.Count - [int]$applied
             if ($applied) {
-                $title = 'В буфере — диктовка, пришедшая без вас'
-                if ($rest) { $title += " (ещё $rest — «Вернуть диктовку»)" }
-                $null = Show-ToastSafe $title $newest.text
+                $notice.Title = 'В буфере — диктовка, пришедшая без вас'
+                if ($rest) { $notice.Title += " (ещё $rest — «Вернуть диктовку»)" }
+                $notice.Text = $newest.text
             } else {
-                $null = Show-ToastSafe "Не дошли до буфера: $rest" 'Взять в буфер — ярлык «Вернуть диктовку» в меню «Пуск»'
+                $notice.Title = "Не дошли до буфера: $rest"
+                $notice.Text = 'Взять в буфер — ярлык «Вернуть диктовку» в меню «Пуск»'
             }
         }
-    } catch { Write-Host "Очередь не записана: $($_.Exception.Message)" -ForegroundColor Yellow; return }
-    try { Confirm-Pending $Url $Auth @($all | ForEach-Object { [string]$_.id }) }
-    catch { Write-Host "Очередь не подтверждена, сервис отдаст её снова: $($_.Exception.Message)" -ForegroundColor Yellow }
+    } catch { Write-Log 'Ошибка сохранения очереди. Проверьте диск и число непрочитанных записей'; return }
+    if ($notice.Title) { $null = Show-ToastSafe $notice.Title $notice.Text }
+    try { Confirm-Pending $Url $Auth @($all | ForEach-Object { [string]$_.id }) $Queue }
+    catch { Write-Log 'Очередь не подтверждена, сервис отдаст её снова' }
 }
 
 function Set-SavedApplied([hashtable]$State, [string]$Id, [long]$Seq) {
-    try { Save-LastSeq $State $Seq }
-    finally {
-        $items = @(Read-History $State.HistoryPath -Strict)
-        $entry = $items | Where-Object { $_.id -ceq $Id } | Select-Object -First 1
-        if ($entry) {
-            $entry | Add-Member -NotePropertyMembers @{ applied = $true; serverSeq = $Seq } -Force
-            Save-History $State.HistoryPath $items $State.HistoryMax
-        }
+    $items = @(Read-History $State.HistoryPath)
+    $entry = $items | Where-Object { $_.id -ceq $Id } | Select-Object -First 1
+    if ($entry) {
+        $entry | Add-Member -NotePropertyMembers @{ applied = $true; serverSeq = $Seq; unread = $false } -Force
+        $entry.PSObject.Properties.Remove('reason')
+        Save-History $State.HistoryPath $items $State.HistoryMax
+        Save-AppliedSeq $State $Seq
     }
 }
 
-function Show-HistoryWindow([string]$Path, [object[]]$Items) {
+function Set-ReadItems([string]$Path, [object[]]$Selected, [int]$Max) {
+    $ids = @($Selected | ForEach-Object { "$($_.id)/$($_.seq)" })
+    Invoke-HistoryLock $Path {
+        $items = @(Read-History $Path)
+        foreach ($item in $items) {
+            if ($item.unread -and $ids -ccontains "$($item.id)/$($item.seq)") { $item.unread = $false }
+        }
+        Save-History $Path $items $Max
+    }
+}
+
+function Show-HistoryWindow([string]$Path, [object[]]$Items, [int]$Max) {
     Add-Type -AssemblyName System.Windows.Forms
+    [Windows.Forms.Application]::EnableVisualStyles()
     $form = New-Object Windows.Forms.Form
+    $form.SuspendLayout()
+    $form.AutoScaleDimensions = [Drawing.SizeF]::new(96, 96)
     try {
         $form.Text = 'Вернуть диктовку'
         $form.StartPosition = 'CenterScreen'
@@ -406,17 +549,38 @@ function Show-HistoryWindow([string]$Path, [object[]]$Items) {
         $toolbar.Dock = 'Top'
         $toolbar.AutoSize = $true
         $toolbar.Padding = [Windows.Forms.Padding]::new(8)
-        $toolbar.WrapContents = $false
+        $toolbar.WrapContents = $true
         $unread = New-Object Windows.Forms.CheckBox
         $unread.AutoSize = $true
         $unread.Text = 'Только непрочитанные'
         $quiet = New-Object Windows.Forms.CheckBox
         $quiet.AutoSize = $true
-        $quiet.Text = 'Только в историю (на час)'
-        $quiet.Checked = Test-Quiet $Path
-        $quiet.Tag = $quiet.Checked
-        $toolbar.Controls.AddRange(@($unread, $quiet))
+        $showQuiet = {
+            $until = Invoke-HistoryLock $Path { Read-Counter "$Path.quiet" 4102444800L }
+            $quiet.Tag = $until -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $quiet.Checked = $quiet.Tag
+            $quiet.Text = if ($quiet.Checked) {
+                'Только в историю (до ' + [DateTimeOffset]::FromUnixTimeSeconds($until).ToLocalTime().ToString('HH:mm') + ')'
+            } else { 'Только в историю (на час)' }
+        }
+        & $showQuiet
+        $search = New-Object Windows.Forms.TextBox
+        $search.Width = 200
+        $searchLabel = New-Object Windows.Forms.Label
+        $searchLabel.Text = 'Поиск'
+        $searchLabel.AutoSize = $true
+        $toolbar.Controls.AddRange(@($unread, $quiet, $searchLabel, $search))
 
+        $split = New-Object Windows.Forms.SplitContainer
+        $split.Dock = 'Fill'
+        $split.Orientation = 'Horizontal'
+        $split.Size = $form.ClientSize
+        $split.SplitterDistance = 250
+        $preview = New-Object Windows.Forms.TextBox
+        $preview.Dock = 'Fill'
+        $preview.Multiline = $preview.ReadOnly = $true
+        $preview.ScrollBars = 'Vertical'
+        $split.Panel2.Controls.Add($preview)
         $grid = New-Object Windows.Forms.DataGridView
         $grid.Dock = 'Fill'
         $grid.ReadOnly = $true
@@ -436,7 +600,7 @@ function Show-HistoryWindow([string]$Path, [object[]]$Items) {
         $actions.Dock = 'Bottom'
         $actions.AutoSize = $true
         $actions.Padding = [Windows.Forms.Padding]::new(8)
-        $actions.WrapContents = $false
+        $actions.WrapContents = $true
         $copy = New-Object Windows.Forms.Button
         $copy.Text = 'Копировать в буфер'
         $copy.AutoSize = $true
@@ -446,12 +610,16 @@ function Show-HistoryWindow([string]$Path, [object[]]$Items) {
         $cancel = New-Object Windows.Forms.Button
         $cancel.Text = 'Закрыть'
         $cancel.DialogResult = 'Cancel'
-        $actions.Controls.AddRange(@($copy, $read, $cancel))
+        $allRead = New-Object Windows.Forms.Button
+        $allRead.Text = 'Все прочитаны'
+        $allRead.AutoSize = $true
+        $actions.Controls.AddRange(@($copy, $read, $allRead, $cancel))
         $form.AcceptButton = $copy
         $form.CancelButton = $cancel
 
         $grid.add_SelectionChanged({
             $selected = $grid.SelectedRows.Count -gt 0
+            $preview.Text = if ($selected) { $grid.SelectedRows[0].Tag.text -replace '\r?\n', [Environment]::NewLine } else { '' }
             $copy.Enabled = $selected
             $read.Enabled = $selected -and $grid.SelectedRows[0].Tag.unread
         })
@@ -459,18 +627,20 @@ function Show-HistoryWindow([string]$Path, [object[]]$Items) {
             $grid.Rows.Clear()
             foreach ($item in $Items) {
                 if ($unread.Checked -and -not $item.unread) { continue }
+                if ($search.Text -and $item.text.IndexOf($search.Text, [StringComparison]::CurrentCultureIgnoreCase) -lt 0) { continue }
                 $status = if ($item.unread) { 'Да' } else { '' }
                 $index = $grid.Rows.Add($status, $item.received, $item.text)
                 $grid.Rows[$index].Tag = $item
             }
             $grid.ClearSelection()
         }
+        $search.add_TextChanged({ & $refresh })
         $unread.add_CheckedChanged({ & $refresh })
         $quiet.add_CheckedChanged({
             if ($quiet.Checked -eq $quiet.Tag) { return }
             try {
                 Set-Quiet $Path $quiet.Checked
-                $quiet.Tag = $quiet.Checked
+                & $showQuiet
             }
             catch {
                 $quiet.Checked = $quiet.Tag
@@ -482,12 +652,25 @@ function Show-HistoryWindow([string]$Path, [object[]]$Items) {
             $form.Tag = @{ Action = 'copy'; Item = $grid.SelectedRows[0].Tag }
             $form.Close()
         })
-        $read.add_Click({
-            if ($grid.SelectedRows.Count -eq 0) { return }
-            $form.Tag = @{ Action = 'read'; Item = $grid.SelectedRows[0].Tag }
-            $form.Close()
+        $mark = {
+            param($selected)
+            try {
+                Set-ReadItems $Path $selected $Max
+                foreach ($entry in $selected) { $entry.unread = $false }
+                & $refresh
+            } catch { $null = [Windows.Forms.MessageBox]::Show($form, 'Не удалось сохранить историю') }
+        }
+        $read.add_Click({ if ($grid.SelectedRows.Count) { & $mark @($grid.SelectedRows[0].Tag) } })
+        $allRead.add_Click({ & $mark @($Items | Where-Object { $_.unread }) })
+        $grid.add_CellDoubleClick({ param($sender, $eventArgs)
+            if ($eventArgs.RowIndex -ge 0) { $copy.PerformClick() }
         })
-        $form.Controls.AddRange(@($grid, $actions, $toolbar))
+        $grid.add_KeyDown({ param($sender, $eventArgs)
+            if ($eventArgs.KeyCode -eq 'Enter') { $eventArgs.SuppressKeyPress = $true; $copy.PerformClick() }
+        })
+        $split.Panel1.Controls.Add($grid)
+        $form.Controls.AddRange(@($split, $actions, $toolbar))
+        $form.ResumeLayout($true)
         $copy.Enabled = $read.Enabled = $false
         & $refresh
         $null = $form.ShowDialog()
@@ -495,14 +678,15 @@ function Show-HistoryWindow([string]$Path, [object[]]$Items) {
     } finally { $form.Dispose() }
 }
 
-function Invoke-Restore([string]$Path) {
-    $rows = @(Read-History $Path)
-    $selection = Show-HistoryWindow $Path $rows
+function Invoke-Restore([string]$Path, [int]$HistoryMax = 20) {
+    $rows = @(Invoke-HistoryLock $Path { Read-History $Path })
+    Show-CorruptNotice
+    $selection = Show-HistoryWindow $Path $rows $HistoryMax
     if (-not $selection) { return }
     $copy = $selection.Action -eq 'copy'
     $pick = $selection.Item
     Invoke-HistoryLock $Path {
-        $items = @(Read-History $Path -Strict)
+        $items = @(Read-History $Path)
         $item = $items | Where-Object {
             if ($pick.id) { $_.id -ceq $pick.id }
             else { -not $_.id -and $_.seq -eq $pick.seq -and $_.text -ceq $pick.text }
@@ -517,8 +701,6 @@ function Invoke-Restore([string]$Path) {
             }
             if ($null -ne $seq) {
                 $state = @{ HistoryPath = $Path; LastSeq = Get-SavedSeq $Path $items }
-                try { Save-LastSeq $state ([long]$seq) }
-                catch { Write-Host "Граница не записана: $($_.Exception.Message)" -ForegroundColor Yellow }
             }
             if ($item) { $item | Add-Member -NotePropertyMembers @{ applied = $true; serverSeq = $seq } -Force }
         }
@@ -527,80 +709,146 @@ function Invoke-Restore([string]$Path) {
             try { Save-History $Path $items $historyMax }
             catch {
                 if (-not $copy) { throw }
-                Write-Host "История не записана: $($_.Exception.Message)" -ForegroundColor Yellow
+                Write-Log 'История не записана'
             }
         }
+        if ($copy -and $null -ne $seq) { Save-AppliedSeq $state $seq }
     }
     if ($copy) { $null = Show-ToastSafe 'В буфере обмена:' $pick.text }
 }
 
 function Invoke-ListenerLoop($Listener, [hashtable]$Config, [hashtable]$State, [string]$Url,
-                             [int]$PollEveryMs, $Clock = [Diagnostics.Stopwatch]::StartNew()) {
-    $nextPoll = $Clock.ElapsedMilliseconds + $PollEveryMs
+                             [int]$PollEveryMs, $Clock = [Diagnostics.Stopwatch]::StartNew(),
+                             [int]$MaxAgeS = 600) {
+    $nextPoll = 0L
+    $retry = 0
+    $startup = $true
+    $queue = [Collections.Queue]::new()
+    $operation = $null
     while ($Listener.IsListening) {
         $context = $null
         try {
             $wait = $Listener.BeginGetContext($null, $null)
             try {
                 while ($true) {
-                    $left = $nextPoll - $Clock.ElapsedMilliseconds
-                    if ($left -le 0) {
-                        Sync-Pending $Url $Config.ExpectedAuth $State
-                        $nextPoll = $Clock.ElapsedMilliseconds + $PollEveryMs
-                    } elseif ($wait.AsyncWaitHandle.WaitOne([int]$left)) { break }
+                    $now = $Clock.ElapsedMilliseconds
+                    if ($Config.Resume) {
+                        foreach ($event in @(Get-Event -SourceIdentifier $Config.Resume -ErrorAction SilentlyContinue)) {
+                            if ($event.SourceEventArgs.Mode -eq 'Resume') { $nextPoll = $now }
+                            Remove-Event -EventIdentifier $event.EventIdentifier
+                        }
+                    }
+                    try {
+                        if ($operation -and $operation.Task.IsCompleted) {
+                            if ($operation.Method -eq 'GET') {
+                                Sync-Pending $Url $Config.PullAuth $State -AutoApply:($startup -and $now -lt $MaxAgeS * 1000) -MaxAgeS $MaxAgeS -Operation $operation -Queue $queue
+                                $startup = $false
+                            } else { Receive-PendingResponse $operation }
+                            $operation = $null
+                        }
+                        if (-not $operation -and $queue.Count) {
+                            $operation = Start-PendingRequest $queue.Dequeue() $Config.PullAuth DELETE
+                        } elseif ($Url -and -not $operation -and $now -ge $nextPoll) {
+                            $quiet = Invoke-HistoryLock $State.HistoryPath { Test-Quiet $State.HistoryPath }
+                            $operation = Start-PendingRequest $Url $Config.PullAuth GET $quiet
+                            $nextPoll = $now + $PollEveryMs
+                        }
+                    } catch {
+                        Write-Log "Ошибка синхронизации ($($_.Exception.GetType().Name))"
+                        $operation = $null
+                        if ($startup -and $retry -lt 3) {
+                            $nextPoll = $now + @(5000,15000,30000)[$retry]
+                            $retry++
+                        } else {
+                            $startup = $false
+                            $nextPoll = $now + $PollEveryMs
+                        }
+                    }
+                    Show-CorruptNotice
+                    $timeout = if ($operation) { 100 } elseif ($Url) { 1000 } else { $PollEveryMs }
+                    if ($wait.AsyncWaitHandle.WaitOne($timeout)) { break }
                 }
                 $context = $Listener.EndGetContext($wait)
             } finally { $wait.AsyncWaitHandle.Close() }
             Invoke-Request $context.Request $context.Response $Config $State
         } catch {
             if (-not $Listener.IsListening) { break }
-            Write-Host "Ошибка в цикле: $($_.Exception.Message)" -ForegroundColor Red
-            if ($context) { try { $context.Response.Abort() } catch { } }
+            Write-Log "Ошибка в цикле ($($_.Exception.GetType().Name))"
+            if (-not $context) { throw }
+            try { $context.Response.Abort() } catch { }
         }
     }
 }
 
+function Get-ListenerToken([string]$Path, [string]$Fallback) {
+    if (-not [IO.File]::Exists($Path)) { return $Fallback }
+    $secret = ConvertTo-SecureString ([IO.File]::ReadAllText($Path)) -ErrorAction Stop
+    try { [Net.NetworkCredential]::new('', $secret).Password } finally { $secret.Dispose() }
+}
+
 if ($dotSourced) { return }
 
-$script:useBurntToast = Initialize-Toast
-if ($Restore) {
-    try { Invoke-Restore $historyPath }
-    catch {
-        $null = Show-ToastSafe 'Действие с историей не выполнено' $_.Exception.Message
-        exit 1
-    }
+$ErrorActionPreference = 'Stop'
+$tokenPath = Join-Path (Split-Path -Parent $historyPath) 'token.dpapi'
+$pullPath = Join-Path (Split-Path -Parent $historyPath) 'pull.dpapi'
+if ($SetToken) {
+    if ($Pull) { $tokenPath = $pullPath }
+    $secret = Read-Host 'Введите токен' -AsSecureString
+    try {
+        if (-not $secret.Length) { throw 'Пустой токен' }
+        Write-LocalFile $tokenPath (ConvertFrom-SecureString $secret)
+    } finally { $secret.Dispose() }
     exit 0
 }
 
-# Тот же токен шлёт debian-сервис (CLIPBOARD_TOKEN в его .env). Пустая переменная — ошибка
-# настройки, а не «auth выключена»: приём без токена — только явным CLIPBOARD_AUTH=off.
-if (-not $env:CLIPBOARD_TOKEN -and $env:CLIPBOARD_AUTH -ne 'off') {
-    Write-Host 'CLIPBOARD_TOKEN не задан — слушатель не стартует (без auth — только CLIPBOARD_AUTH=off)' -ForegroundColor Red
+try {
+    $script:useBurntToast = Initialize-Toast
+    if ($Restore) {
+        Invoke-Restore $historyPath $historyMax
+        exit 0
+    }
+
+    $address = [Net.IPAddress]::Parse($ListenHost)
+    if ($address.AddressFamily -ne 'InterNetwork' -or $address.Equals([Net.IPAddress]::Any)) {
+        throw 'Укажите конкретный IPv4'
+    }
+    $local = [Net.IPAddress]::IsLoopback($address)
+    $pushToken = Get-ListenerToken $tokenPath $env:CLIPBOARD_TOKEN
+    $pullToken = Get-ListenerToken $pullPath $env:CLIPBOARD_PULL_TOKEN
+    if (-not $pushToken -and (-not $local -or $env:CLIPBOARD_AUTH -ne 'off')) { throw 'CLIPBOARD_TOKEN не задан' }
+    if (-not $pullToken) { $pullToken = $pushToken }
+    if ($pendingUrl) { Assert-PendingUrl $pendingUrl }
+    $config = @{
+        ExpectedAuth = if ($pushToken) { "Bearer $pushToken" } else { $null }
+        PullAuth = if ($pullToken) { "Bearer $pullToken" } else { $null }
+        AllowLegacy = $local -and $env:VTC_ALLOW_LEGACY -eq 'on'
+        MaxBytes = $maxBodyBytes
+        TimeoutMs = $bodyTimeoutMs
+    }
+    $state = New-ListenerState $historyPath $historyMax
+    $listener = [Net.HttpListener]::new()
+    $listener.Prefixes.Add("http://$($address.IPAddressToString):$port/clipboard/")
+    $listener.Start()
+    Write-Log "Слушатель запущен на $ListenHost"
+    if ($pendingUrl) {
+        try {
+            $null = Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName PowerModeChanged -SourceIdentifier 'VtcPower'
+            $config.Resume = 'VtcPower'
+        } catch { Write-Log 'События питания недоступны, остаётся периодическая проверка' }
+    }
+    Invoke-ListenerLoop $listener $config $state $pendingUrl $pendingEveryMs -MaxAgeS $autoApplyMaxAgeS
+} catch {
+    Write-Log "Остановка из-за ошибки ($($_.Exception.GetType().Name)), строка $($_.InvocationInfo.ScriptLineNumber)"
+    $message = 'Проверьте настройки и listener.log в папке Voice_to_Clipboard.'
+    if ($Restore) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $null = [Windows.Forms.MessageBox]::Show($message, 'Не удалось открыть историю')
+    } else {
+        $null = Show-ToastSafe 'Слушатель не запущен' $message
+    }
     exit 1
+} finally {
+    if ($config.Resume) { Unregister-Event -SourceIdentifier $config.Resume -ErrorAction SilentlyContinue }
+    if ($listener) { $listener.Close() }
+    if ($script:pendingClient) { $script:pendingClient.Dispose() }
 }
-$config = @{
-    ExpectedAuth = if ($env:CLIPBOARD_TOKEN) { "Bearer $($env:CLIPBOARD_TOKEN)" } else { $null }
-    MaxBytes     = $maxBodyBytes
-    TimeoutMs    = $bodyTimeoutMs
-}
-$state = New-ListenerState $historyPath $historyMax
-if ($config.ExpectedAuth) { Write-Host "Auth: требуется Bearer-токен" } else { Write-Host "Auth: выключена (CLIPBOARD_AUTH=off)" }
-
-$listener = New-Object System.Net.HttpListener
-$listener.Prefixes.Add("http://+:$port/clipboard/")
-$listener.Start()
-
-Write-Host "Clipboard server started on port $port. Waiting for voice-to-clipboard..."
-
-# Остановить listener при необработанной ошибке. Ctrl+C и остановку задачи отдельно не
-# ловим: процесс завершается, и порт освобождается вместе с ним.
-trap { $listener.Stop(); break }
-
-# Слушатель уже принимает: свежая прямая доставка, пришедшая во время забора очереди, ляжет в
-# буфер после него, а более ранняя из очереди по seq её не перебьёт.
-Sync-Pending $pendingUrl $config.ExpectedAuth $state -AutoApply -MaxAgeS $autoApplyMaxAgeS
-
-Invoke-ListenerLoop $listener $config $state $pendingUrl $pendingEveryMs
-
-$listener.Stop()
-Write-Host "Clipboard server stopped."

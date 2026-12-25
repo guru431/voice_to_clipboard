@@ -1,9 +1,11 @@
-﻿# Pester 5+ тесты Voice_to_Clipboard.ps1: файл dot-source'ится ради функций, слушатель не
+﻿#Requires -Modules @{ ModuleName='Pester'; ModuleVersion='5.5' }
+# Pester 5+ тесты Voice_to_Clipboard.ps1: файл dot-source'ится ради функций, слушатель не
 # стартует. Буфер обмена и уведомления подменены в тестах.
 
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\Voice_to_Clipboard.ps1')
 
+    $script:logPath = Join-Path $TestDrive 'listener.log'
     # Поток, чтение из которого не заканчивается, пока его не отпустят: медленный отправитель.
     if (-not ('StalledStream' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -85,11 +87,11 @@ Describe 'Get-Dictation' {
     }
 
     It 'JSON: поле text вместо message' {
-        (Get-Dictation 'application/json' (Get-Bytes '{"text":"привет"}')).Text | Should -Be 'привет'
+        (Get-Dictation 'application/json' (Get-Bytes '{"text":"привет","seq":1}')).Text | Should -Be 'привет'
     }
 
     It 'text/plain — текст как есть' {
-        $d = Get-Dictation 'text/plain; charset=utf-8' (Get-Bytes '{"message":"не JSON, а текст"}')
+        $d = Get-Dictation 'text/plain; charset=utf-8' (Get-Bytes '{"message":"не JSON, а текст"}') -AllowLegacy
         $d.Text | Should -Be '{"message":"не JSON, а текст"}'
         $d.Seq | Should -BeNullOrEmpty
     }
@@ -104,6 +106,9 @@ Describe 'Get-Dictation' {
         @{ name = 'message пустой'; ctype = 'application/json'; body = '{"message":"  "}'; status = 400 }
         @{ name = 'массив'; ctype = 'application/json'; body = '["x"]'; status = 400 }
         @{ name = 'битый JSON'; ctype = 'application/json'; body = '{"message":'; status = 400 }
+        @{ name = 'неверный seq'; ctype = 'application/json'; body = '{"message":"x","seq":9223372036854775807}'; status = 400 }
+        @{ name = 'нет seq'; ctype = 'application/json'; body = '{"message":"x"}'; status = 400 }
+        @{ name = 'plain без разрешения'; ctype = 'text/plain'; body = 'plain'; status = 415 }
         @{ name = 'seq строкой'; ctype = 'application/json'; body = '{"message":"x","seq":"1"}'; status = 400 }
         @{ name = 'чужой тип'; ctype = 'application/xml'; body = '<x/>'; status = 415 }
         @{ name = 'без типа'; ctype = ''; body = '{"message":"x"}'; status = 415 }
@@ -137,7 +142,7 @@ Describe 'Invoke-Dictation' {
         Mock Show-Toast { }
         $r = Invoke-Dictation @{ Text = 'x'; Seq = 5 } $state
         $r.Status | Should -Be 503
-        $r.Body.error | Should -Match 'clipboard busy'
+        $r.Body.error | Should -Be 'clipboard or history unavailable'
         Should -Invoke Set-Clipboard -Times 3 -Exactly
         $state.LastSeq | Should -Be 0
     }
@@ -319,6 +324,9 @@ Describe 'Sync-Pending' {
         Sync-Pending 'u' 'Bearer x' $state -AutoApply -MaxAgeS 600
         $copied.ToArray() | Should -Be @('свежая')
         $state.LastSeq | Should -Be 200
+        $first = @(Read-History $state.HistoryPath)[0]
+        $first.unread | Should -BeFalse
+        $first.reason | Should -BeNullOrEmpty
         @(Read-History $state.HistoryPath).text | Should -Be @('свежая', 'давняя')
         Should -Invoke Get-Pending -Times 1 -Exactly -ParameterFilter { $Auth -eq 'Bearer x' }
         Should -Invoke Confirm-Pending -Times 1 -Exactly -ParameterFilter { ($Ids -join ',') -eq 'a,b' -and $Auth -eq 'Bearer x' }
@@ -461,23 +469,27 @@ Describe 'Persisted clipboard order' {
 
 Describe 'Confirm-Pending' {
     It 'DELETE с id через запятую и токеном' {
-        Mock Invoke-WebRequest { }
-        Confirm-Pending 'http://x/pending' 'Bearer t' @('a', 'b')
-        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
-            "$Uri" -eq 'http://x/pending?ids=a,b' -and $Method -eq 'Delete' -and $Headers.Authorization -eq 'Bearer t' }
+        Mock Start-PendingRequest { @{} }
+        Mock Receive-PendingResponse { }
+        Confirm-Pending 'https://x/pending' 'Bearer t' @('a b', 'b')
+        Should -Invoke Start-PendingRequest -Exactly -Times 1 -ParameterFilter {
+            $Url -eq 'https://x/pending?ids=a%20b,b' -and $Method -eq 'DELETE' -and $Auth -eq 'Bearer t' }
+        $queue = [Collections.Queue]::new()
+        Confirm-Pending 'https://x/pending' 'Bearer t' (1..101) $queue
+        $queue.Count | Should -Be 3
     }
 }
 
 Describe 'Get-Pending' {
-    It 'декодирует ответ как UTF-8 и передаёт токен' {
-        Mock Invoke-WebRequest {
-            $bytes = [Text.Encoding]::UTF8.GetBytes('{"items":[{"id":"a","seq":1,"age_s":5,"text":"привет"}]}')
-            [pscustomobject]@{ RawContentStream = (New-Object IO.MemoryStream (, $bytes)) }
-        }
-        $items = @(Get-Pending 'http://x/pending' 'Bearer t')
+    It 'отклоняет HTTP вне loopback и отсутствие items, пропускает брак' {
+        { Assert-PendingUrl 'http://x/pending' } | Should -Throw
+        Mock Start-PendingRequest { @{} }
+        Mock Receive-PendingResponse { '{}' }
+        { Get-Pending 'https://x/pending' 'Bearer t' } | Should -Throw
+        Mock Receive-PendingResponse { '{"items":[null,{},{"id":"123456789abc","seq":1,"age_s":5,"text":"привет"}]}' }
+        $items = @(Get-Pending 'https://x/pending' 'Bearer t')
         $items.Count | Should -Be 1
         $items[0].text | Should -Be 'привет'
-        Should -Invoke Invoke-WebRequest -ParameterFilter { $Headers.Authorization -eq 'Bearer t' }
     }
 }
 
@@ -591,6 +603,14 @@ Describe 'Invoke-Request' {
     }
 
     # Находка 2026-10-21: медленная загрузка держала единственный цикл слушателя.
+    It 'прерывает слишком большой chunked запрос' {
+        $request = New-FakeRequest -Body ('a' * 1025)
+        $request.ContentLength64 = -1
+        Invoke-Request $request $resp $config $state
+        $resp.StatusCode | Should -Be 413
+        Should -Invoke Set-Clipboard -Times 0
+    }
+
     It 'тело не пришло в срок — соединение оборвано, цикл свободен' {
         $stream = New-Object StalledStream
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -622,11 +642,138 @@ Describe 'Период опроса очереди' {
             $script:clock.ElapsedMilliseconds += 240000
             if ($script:clock.ElapsedMilliseconds -eq 720000) { $script:listener.IsListening = $false }
         }
+        Mock Invoke-HistoryLock { $false }
+        Mock Start-PendingRequest { @{ Method = 'GET'; Task = @{ IsCompleted = $true } } }
         Mock Sync-Pending { }
 
         Invoke-ListenerLoop $listener @{} @{} 'u' 300000 $clock
 
         Should -Invoke Invoke-Request -Times 3 -Exactly
-        Should -Invoke Sync-Pending -Times 1 -Exactly -ParameterFilter { -not $AutoApply }
+        Should -Invoke Start-PendingRequest -Times 2 -Exactly
+        Should -Invoke Sync-Pending -Times 1 -Exactly -ParameterFilter { $AutoApply }
+    }
+}
+
+
+Describe 'Восстановление файлов' {
+    BeforeEach {
+        $script:path = Join-Path $TestDrive "history-$([guid]::NewGuid()).json"
+        Mock Show-Toast { }
+        Mock Set-Clipboard { }
+    }
+    It 'сохраняет повреждённые файлы и снова принимает текст' {
+        foreach ($file in @($path, "$path.seq", "$path.quiet")) {
+            [IO.File]::WriteAllBytes($file, [byte[]]@(0,0,0))
+        }
+        $state = New-ListenerState $path 20
+        (Invoke-Dictation @{ Text = 'новая'; Seq = 10; Id = 'd' } $state).Status | Should -Be 200
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter '*.corrupt.*').Count | Should -Be 3
+        Show-CorruptNotice
+        Show-CorruptNotice
+        Should -Invoke Show-Toast -Times 1 -Exactly -ParameterFilter { $Title -eq 'Восстановление истории' }
+        [IO.File]::WriteAllText("$path.seq", '9223372036854775807')
+        (New-ListenerState $path 20).LastSeq | Should -Be 10
+    }
+
+    It 'после отказа истории та же запись не становится устаревшей' {
+        $state = New-ListenerState $path 20
+        $data = @{ Text = 'retry'; Seq = 10; Id = 'r' }
+        Mock Save-History { throw 'full' }
+        (Invoke-Dictation $data $state).Status | Should -Be 503
+        $state.LastSeq | Should -Be 0
+        Mock Save-History { }
+        (Invoke-Dictation $data $state).Body.applied | Should -BeTrue
+    }
+
+    It 'сбой файла seq после записи истории не приводит к дублю' {
+        Mock Save-LastSeq { throw 'full' }
+        $state = New-ListenerState $path 20
+        $data = @{ Text = 'retry'; Seq = 10; Id = 'r' }
+        (Invoke-Dictation $data $state).Status | Should -Be 200
+        (New-ListenerState $path 20).LastSeq | Should -Be 10
+        (Invoke-Dictation $data $state).Body.applied | Should -BeTrue
+        Should -Invoke Set-Clipboard -Exactly -Times 1
+    }
+
+    It 'сохраняет токен в DPAPI текущего пользователя с резервным источником из окружения' {
+        $secret = ConvertTo-SecureString 'fake-secret-value' -AsPlainText -Force
+        try { Write-LocalFile $path (ConvertFrom-SecureString $secret) } finally { $secret.Dispose() }
+        [IO.File]::ReadAllText($path) | Should -Not -Match 'fake-secret-value'
+        (Get-ListenerToken $path 'old') | Should -Be 'fake-secret-value'
+        (Get-ListenerToken "$path.other" 'old') | Should -Be 'old'
+    }
+
+    It 'удаляет управляющие символы, экранирует XML и не разделяет суррогатные пары' {
+        $text = 'A' + [char]1 + '<&'
+        (Escape-XmlText $text) | Should -Be 'A&lt;&amp;'
+        $long = Escape-XmlText (('a' * 248) + '😀😀')
+        { [Xml.XmlConvert]::VerifyXmlChars($long) } | Should -Not -Throw
+        $long.Length | Should -BeLessOrEqual 250
+    }
+
+    It 'массовая отметка не затрагивает пришедшие после открытия окна записи' {
+        Add-History $path @(@{ id='a'; seq=1; text='a'; unread=$true }) 20
+        $shown = @(Read-History $path)
+        Add-History $path @(@{ id='b'; seq=2; text='b'; unread=$true }) 20
+        Set-ReadItems $path $shown 20
+        @(Read-History $path).unread | Should -Be @($true,$false)
+    }
+}
+
+
+Describe 'Loopback и процессы' -Tag Integration {
+    It 'HttpClient параллельно с HttpListener получает UTF-8 и не следует редиректу' {
+        $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $socket.Start()
+        $port = $socket.LocalEndpoint.Port
+        $socket.Stop()
+        $url = "http://127.0.0.1:$port/vtc/"
+        $local = [Net.HttpListener]::new()
+        $local.Prefixes.Add($url)
+        try {
+            $local.Start()
+            foreach ($code in 200,302) {
+                $wait = $local.GetContextAsync()
+                $op = Start-PendingRequest $url 'Bearer example' GET $true
+                $wait.Wait(3000) | Should -BeTrue
+                $ctx = $wait.Result
+                $ctx.Request.Headers['X-VTC-Quiet'] | Should -Be '1'
+                $ctx.Request.Headers['Authorization'] | Should -Be 'Bearer example'
+                $ctx.Response.StatusCode = $code
+                $ctx.Response.RedirectLocation = $url
+                $ctx.Response.Close((Get-Bytes '{"items":[{"id":"0123456789ab","seq":5,"age_s":0,"text":"привет"}]}'), $false)
+                $op.Task.Wait(3000) | Should -BeTrue
+                if ($code -eq 302) { { Get-Pending $url '' $op } | Should -Throw }
+                else { (Get-Pending $url '' $op).text | Should -Be 'привет' }
+            }
+        } finally {
+            $local.Close()
+            if ($script:pendingClient) { $script:pendingClient.Dispose(); $script:pendingClient = $null }
+        }
+    }
+
+    It 'отдельный процесс ждёт освобождения mutex истории' {
+        $path = Join-Path $TestDrive 'shared.json'
+        $name = "VtcTest-$([guid]::NewGuid())"
+        $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $name)
+        $source = (Resolve-Path (Join-Path $PSScriptRoot '..\Voice_to_Clipboard.ps1')).Path
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = "$PSHOME\powershell.exe"
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.Arguments = "-NoProfile -NonInteractive -Command `"`$ErrorActionPreference='Stop'; . '$source'; [Threading.EventWaitHandle]::OpenExisting('$name').Set() | Out-Null; Invoke-HistoryLock '$path' { [IO.File]::WriteAllText('$path','done') }`""
+        $child = [Diagnostics.Process]::new()
+        $child.StartInfo = $start
+        try {
+            Invoke-HistoryLock $path {
+                $null = $child.Start()
+                $ready.WaitOne(5000) | Should -BeTrue
+                $child.WaitForExit(200) | Should -BeFalse
+                [IO.File]::Exists($path) | Should -BeFalse
+            }
+            $child.WaitForExit(5000) | Should -BeTrue
+            $child.ExitCode | Should -Be 0
+            [IO.File]::ReadAllText($path) | Should -Be 'done'
+        } finally { $child.Dispose(); $ready.Dispose() }
     }
 }
