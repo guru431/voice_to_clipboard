@@ -14,6 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
+import math
+import re
+import stat
+import tempfile
+import threading
+import unicodedata
 import hmac
 import json
 import logging
@@ -23,11 +30,18 @@ import sys
 import time
 import uuid
 from collections import Counter, OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import lru_cache
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # Windows, локальные тесты
+    fcntl = None
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -42,6 +56,17 @@ from starlette.datastructures import UploadFile
 # Config from env
 # ---------------------------------------------------------------------------
 
+_config_errors: list[str] = []
+
+
+def _number(name: str, default: int | float):
+    try:
+        return type(default)(os.environ.get(name, default))
+    except ValueError:
+        _config_errors.append(f"{name}: неверное числовое значение")
+        return default
+
+
 WHISPER_URL = os.environ.get(
     "WHISPER_URL", "http://127.0.0.1:8000/v1/audio/transcriptions")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-1")
@@ -50,21 +75,26 @@ LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8000/v1/chat/completions")
 LLM_MODEL = os.environ.get("LLM_MODEL", "chat")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 # Задайте отдельный ключ, если у сервиса распознавания свои учётные данные.
-WHISPER_API_KEY = os.environ.get("WHISPER_API_KEY", "") or LLM_API_KEY
+WHISPER_API_KEY = os.environ.get("WHISPER_API_KEY")
+WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "")
+WHISPER_USE_DICTIONARY_PROMPT = os.environ.get("WHISPER_USE_DICTIONARY_PROMPT", "off")
+WHISPER_PROMPT_CHARS = _number("WHISPER_PROMPT_CHARS", 600)
+LLM_TEMPERATURE = os.environ.get("LLM_TEMPERATURE", "off")
 
 # Промпт режима по умолчанию (корректура); у остальных режимов — prompt-<режим>.md рядом.
 PROMPT_PATH = Path(os.environ.get("PROMPT_PATH", Path(__file__).with_name("prompt.md")))
 # Личный словарь имён и терминов — приватный файл вне git; нет файла — нет словаря.
+DICTIONARY_WRITABLE = os.environ.get("DICTIONARY_WRITABLE", "off")
+DICTIONARY_LIMIT = 32 * 1024
 DICTIONARY_PATH = Path(os.environ.get("DICTIONARY_PATH", "/etc/voice_to_clipboard/dictionary.md"))
 
 NOTES_FILE = Path(os.environ.get(
     "NOTES_FILE",
     "/var/lib/voice_to_clipboard/dictations.md",
 ))
-# UID/GID www-data на Debian для записи в общий журнал.
-NOTES_OWNER_UID = int(os.environ.get("NOTES_OWNER_UID", "33"))
-NOTES_OWNER_GID = int(os.environ.get("NOTES_OWNER_GID", "33"))
-
+REVIEW_PUBLIC_URL = os.environ.get("REVIEW_PUBLIC_URL", "").rstrip("/")
+TG_WARN_FIDELITY = os.environ.get("TG_WARN_FIDELITY", "off")
+ALERT_QUEUE_AGE_S = _number("ALERT_QUEUE_AGE_S", 0)
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 
@@ -78,28 +108,35 @@ WEBHOOK_AUTH = os.environ.get("WEBHOOK_AUTH", "on")
 # токен. Без токена — так же только явным CLIPBOARD_AUTH=off.
 CLIPBOARD_TOKEN = os.environ.get("CLIPBOARD_TOKEN", "")
 CLIPBOARD_AUTH = os.environ.get("CLIPBOARD_AUTH", "on")
+CLIPBOARD_PULL_TOKEN = os.environ.get("CLIPBOARD_PULL_TOKEN", "")
+MAX_CONCURRENT_JOBS = _number("MAX_CONCURRENT_JOBS", 4)
+BODY_TIMEOUT = _number("BODY_TIMEOUT", 30.0)
 
 # Предел размера входящего аудио — защита от загрузки гигантского тела в память.
-MAX_AUDIO_BYTES = int(os.environ.get("MAX_AUDIO_BYTES", str(25 * 1024 * 1024)))  # 25 MiB
+MAX_AUDIO_BYTES = _number("MAX_AUDIO_BYTES", 25 * 1024 * 1024)  # 25 MiB
 MAX_REVISION_BYTES = 4 * 1024 * 1024
+MAX_HISTORY_BYTES = 96 * 1024 * 1024
+MAX_PENDING_BYTES = 16 * 1024 * 1024
 MAX_CLIPBOARD_BYTES = 1024 * 1024  # Read-Body в Voice_to_Clipboard.ps1
 
 # Таймауты
-WHISPER_TIMEOUT = float(os.environ.get("WHISPER_TIMEOUT", "120"))
-LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "120"))
-DELIVERY_TIMEOUT = float(os.environ.get("DELIVERY_TIMEOUT", "15"))
+WHISPER_TIMEOUT = _number("WHISPER_TIMEOUT", 120.0)
+LLM_TIMEOUT = _number("LLM_TIMEOUT", 120.0)
+DELIVERY_TIMEOUT = _number("DELIVERY_TIMEOUT", 15.0)
 # Сколько при остановке службы ждать незавершённые доставки (systemd ждёт 90 с).
-SHUTDOWN_GRACE = float(os.environ.get("SHUTDOWN_GRACE", "30"))
+SHUTDOWN_GRACE = _number("SHUTDOWN_GRACE", 30.0)
 
 # Карточки на локальном диске: срок и число завершённых записей.
 STATE_PATH = Path(os.environ.get("STATE_PATH", "/var/lib/voice_to_clipboard/state.sqlite3"))
-HISTORY_TTL = float(os.environ.get("HISTORY_TTL", str(24 * 3600)))
-HISTORY_MAX = int(os.environ.get("HISTORY_MAX", "100"))
+if DICTIONARY_WRITABLE == "on" and "DICTIONARY_PATH" not in os.environ:
+    DICTIONARY_PATH = STATE_PATH.with_name("dictionary.md")
+HISTORY_TTL = _number("HISTORY_TTL", 24 * 3600.0)
+HISTORY_MAX = _number("HISTORY_MAX", 100)
 # Активные и недоставленные записи не вытесняются историей. При заполнении — 503.
-STATE_MAX = int(os.environ.get("STATE_MAX", "1000"))
+STATE_MAX = _number("STATE_MAX", 1000)
 # Сколько слушатель на work может забрать диктовку, не дошедшую до буфера (work был выключен,
 # пользователь не вошёл): GET /vtc/clipboard/pending.
-PENDING_TTL = float(os.environ.get("PENDING_TTL", str(12 * 3600)))
+PENDING_TTL = _number("PENDING_TTL", 12 * 3600.0)
 STATE_SWEEP_INTERVAL = 30.0
 
 # Повторы доставки: паузы между тремя попытками; Retry-After длиннее предела не ждём.
@@ -155,6 +192,11 @@ class Dictation:
     telegram_sent: int = 0
     telegram_uncertain: bool = False
     telegram_layout: int = 0  # Старые карточки возобновляют отправку с исходными границами.
+    warnings: list[str] = field(default_factory=list)
+    telegram_footer: str = ""
+    uncertain_targets: set[str] = field(default_factory=set)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    plan_saved: bool = field(default=False, init=False)
     resending: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     delivery_done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -164,6 +206,8 @@ class Dictation:
             "id": self.id, "seq": self.seq, "received": self.received.isoformat(timespec="seconds"),
             "mode": self.mode, "to": list(self.targets), "source": self.source,
             "raw": self.raw, "text": self.text, "error": self.error,
+            "state": _recent_state(self), "warnings": self.warnings,
+            "dictionary_writable": DICTIONARY_WRITABLE == "on",
             "timings": self.timings, "delivery": self.delivery,
             "delivery_text": self.delivery_text,
             "resend": {"targets": list(_resend_targets(self)), "uncertain": _resend_uncertain(self)},
@@ -185,18 +229,29 @@ class DeliveryError(Exception):
 
 _history: OrderedDict[str, Dictation] = OrderedDict()
 _db: sqlite3.Connection | None = None
+_state_file = None
 _state_lock: asyncio.Lock
+_jobs: asyncio.Semaphore
+_shutting_down = asyncio.Event()
+_note_lock = threading.Lock()
+_dictionary_lock = threading.Lock()
 _submission_lock: asyncio.Lock
 _last_seq = 0
 _deleted: set[str] = set()
 _stats: dict = {}
 
 
-def _payload(d: Dictation, done: bool | None = None, bound_key: str | None = None) -> str:
+def _payload(d: Dictation, done: bool | None = None, bound_key: str | None = None,
+             delivery_done: bool | None = None, *, handed: bool = False) -> str:
     data = {k: v for k, v in vars(d).items() if k not in (
-        "done", "delivery_done", "resending", "operation", "operation_digest", "telegram_layout")}
+        "done", "delivery_done", "resending", "operation", "operation_digest", "telegram_layout",
+        "lock", "plan_saved", "uncertain_targets")}
+    if d.text is not None and d.delivery_text == d.text:
+        del data["delivery_text"]
+    if handed:
+        data["delivery"] = {**d.delivery, "clipboard": "handed"}
     data.update(received=d.received.isoformat(), done=d.done.is_set() if done is None else done,
-                delivery_done=d.delivery_done.is_set())
+                delivery_done=d.delivery_done.is_set() if delivery_done is None else delivery_done)
     if bound_key is not None:
         data["key"] = bound_key
     return json.dumps(data, ensure_ascii=False)
@@ -210,18 +265,30 @@ def _write_state(did: str | None, payload: str | None, deleted: set[str],
             _db.execute("INSERT INTO dictations VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                         (did, payload))
         if metadata is not None:
-            seq, operation, digest, layout, sent, uncertain = metadata
+            seq, operation, digest, layout, sent, uncertain, targets = metadata
             _db.execute("UPDATE sequence SET last=? WHERE last < ?", (seq, seq))
             # Telegram progress is committed independently of the card by _write_telegram_progress.
-            _db.execute("INSERT INTO delivery_state VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                        (did, operation, digest, layout, sent, uncertain))
+            _db.execute("""INSERT INTO delivery_state (id, operation, digest, layout, sent, uncertain, uncertain_targets)
+                           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                           uncertain_targets=excluded.uncertain_targets""",
+                        (did, operation, digest, layout, sent, uncertain, targets))
+
+
+async def _commit(coro) -> None:
+    # Не закрывать соединение и не пускать следующую транзакцию, пока поток пишет.
+    write = asyncio.create_task(coro)
+    try:
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        await write
+        raise
 
 
 async def _persist(d: Dictation | None = None, *, done: bool | None = None,
-                   bound_key: str | None = None) -> None:
-    if _db is None:
-        return
+                   bound_key: str | None = None, delivery_done: bool | None = None) -> None:
     async with _state_lock:
+        if _db is None:
+            raise sqlite3.OperationalError("state closed")
         deleted = set(_deleted)
         if d is not None and d.id not in _history:
             if bound_key is not None:
@@ -230,22 +297,18 @@ async def _persist(d: Dictation | None = None, *, done: bool | None = None,
         if d is None and not deleted:
             return
         metadata = (d.seq, d.operation, d.operation_digest, d.telegram_layout,
-                    d.telegram_sent, d.telegram_uncertain) if d else None
-        payload = _payload(d, done, bound_key) if d else None
+                    d.telegram_sent, d.telegram_uncertain, json.dumps(sorted(d.uncertain_targets))) if d else None
+        payload = _payload(d, done, bound_key, delivery_done) if d else None
 
         async def commit() -> None:
             await asyncio.to_thread(_write_state, d.id if d else None, payload, deleted, metadata)
             _deleted.difference_update(deleted)
             if bound_key is not None:
                 d.key = bound_key
+            if done and d.delivery_text is not None:
+                d.plan_saved = True
 
-        write = asyncio.create_task(commit())
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            # Не закрывать соединение и не пускать следующую транзакцию, пока поток пишет.
-            await write
-            raise
+        await _commit(commit())
 
 
 def _write_telegram_progress(did: str, sent: int, uncertain: bool) -> None:
@@ -257,17 +320,15 @@ def _write_telegram_progress(did: str, sent: int, uncertain: bool) -> None:
 
 async def _persist_telegram(d: Dictation, sent: int, uncertain: bool) -> None:
     async def commit() -> None:
-        if _db is not None:
-            await asyncio.to_thread(_write_telegram_progress, d.id, sent, uncertain)
+        if _db is None:
+            raise sqlite3.OperationalError("state closed")
+        await asyncio.to_thread(_write_telegram_progress, d.id, sent, uncertain)
+        if sent > d.telegram_sent:
+            d.uncertain_targets.discard("telegram")
         d.telegram_sent, d.telegram_uncertain = sent, uncertain
 
     async with _state_lock:
-        write = asyncio.create_task(commit())
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            await write
-            raise
+        await _commit(commit())
 
 
 def _validate_record(d: Dictation, did: str, done: bool, delivery_done: bool) -> None:
@@ -291,16 +352,36 @@ def _validate_record(d: Dictation, did: str, done: bool, delivery_done: bool) ->
             type(d.error.get("status")) is not int or not 400 <= d.error["status"] < 600):
         raise ValueError("invalid error state")
     if (type(d.telegram_sent) is not int or d.telegram_sent < 0 or
-            type(d.telegram_uncertain) is not bool or d.telegram_layout not in (0, 1)):
+            type(d.telegram_uncertain) is not bool or d.telegram_layout not in (0, 1, 2)):
         raise ValueError("invalid Telegram progress")
 
 
+def _regular_file(path: Path, flags: int, mode: int) -> int:
+    if path.is_symlink():
+        raise OSError("symlink not allowed")
+    fd = os.open(path, flags | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), mode)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("not a regular file")
+    return fd
+
+
 def _open_state() -> None:
-    global _db, _last_seq
+    global _db, _last_seq, _state_file
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _db = sqlite3.connect(STATE_PATH, timeout=5, check_same_thread=False)
     try:
-        os.chmod(STATE_PATH, 0o600)
+        if fcntl:
+            _state_file = os.fdopen(_regular_file(STATE_PATH.with_suffix(".lock"), os.O_RDWR, 0o600), "r+b")
+            fcntl.flock(_state_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.fdopen(_regular_file(STATE_PATH, os.O_RDWR, 0o600), "r+b") as state:
+            if hasattr(os, "fchmod"):
+                os.fchmod(state.fileno(), 0o600)
+        _db = sqlite3.connect(STATE_PATH, timeout=5, check_same_thread=False)
+        if _db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+            _db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            if _db.execute("PRAGMA page_count").fetchone()[0]:
+                _db.execute("VACUUM")
+        _db.execute("PRAGMA journal_mode=WAL")
         _db.execute("PRAGMA foreign_keys = ON")
         _db.executescript("""
             BEGIN;
@@ -313,13 +394,15 @@ def _open_state() -> None:
             INSERT INTO sequence SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM sequence);
             COMMIT;
         """)
+        if "uncertain_targets" not in {row[1] for row in _db.execute("PRAGMA table_info(delivery_state)")}:
+            _db.execute("ALTER TABLE delivery_state ADD COLUMN uncertain_targets TEXT NOT NULL DEFAULT '[]'")
         _last_seq = _db.execute("SELECT last FROM sequence").fetchone()[0]
         _history.clear()
         _deleted.clear()
-        rows = _db.execute("""SELECT d.id, d.data, s.operation, s.digest, s.layout, s.sent, s.uncertain
+        rows = _db.execute("""SELECT d.id, d.data, s.operation, s.digest, s.layout, s.sent, s.uncertain, s.uncertain_targets
                               FROM dictations d LEFT JOIN delivery_state s ON d.id = s.id ORDER BY d.rowid""")
         recovered = []
-        for did, payload, operation, digest, layout, sent, uncertain in rows:
+        for did, payload, operation, digest, layout, sent, uncertain, targets in rows:
             try:
                 data = json.loads(payload)
                 done, delivery_done = data.pop("done"), data.pop("delivery_done")
@@ -327,7 +410,14 @@ def _open_state() -> None:
                 if not isinstance(data["targets"], list):
                     raise ValueError("invalid targets")
                 data["targets"] = tuple(data["targets"])
+                data.setdefault("delivery_text", data.get("text") if done else None)
                 d = Dictation(**data)
+                if (not isinstance(d.warnings, list) or not all(isinstance(w, str) for w in d.warnings)
+                        or not isinstance(d.telegram_footer, str) or not isinstance(d.timings, dict)):
+                    raise ValueError("invalid card metadata")
+                d.uncertain_targets = set(json.loads(targets or "[]"))
+                if not d.uncertain_targets <= set(TARGETS):
+                    raise ValueError("invalid uncertain targets")
                 if layout is not None:
                     if uncertain not in (0, 1):
                         raise ValueError("invalid Telegram uncertainty")
@@ -341,6 +431,8 @@ def _open_state() -> None:
                 pending = [t for t, status in d.delivery.items() if status == "pending"]
                 for target in pending:
                     d.delivery[target] = "uncertain: перезапуск во время доставки"
+                d.uncertain_targets.update(t for t, status in d.delivery.items()
+                                           if status.startswith(("uncertain", "cancelled")))
                 if not done or not delivery_done or pending:
                     recovered.append(d)
             except (TypeError, ValueError, KeyError, AttributeError, OSError, OverflowError) as e:
@@ -367,42 +459,85 @@ def _open_state() -> None:
             _db.execute("DELETE FROM delivery_state WHERE id NOT IN (SELECT id FROM dictations)")
             _db.execute("UPDATE sequence SET last=? WHERE last < ?", (_last_seq, _last_seq))
     except BaseException:
-        _db.close()
-        _db = None
+        _close_state()
         raise
 
 
 def _close_state() -> None:
-    global _db
+    global _db, _state_file
     if _db is not None:
         _db.close()
         _db = None
+    if _state_file is not None:
+        _state_file.close()
+        _state_file = None
 
 
 def _reset_stats() -> None:
     _stats.update(since=datetime.now().isoformat(timespec="seconds"), dictations=0,
-                  errors=Counter(), stages={}, delivery={t: Counter() for t in TARGETS})
+                  errors=Counter(), stages={}, delivery={t: Counter() for t in TARGETS},
+                  windows_listener=dict(last_poll_at=None, last_push_at=None, last_push_status=None, quiet=None),
+                  last_alert={})
 
 
 _reset_stats()
 
 
 def config_problems() -> list[str]:
-    problems = []
+    problems = list(_config_errors)
     if not WEBHOOK_TOKEN and WEBHOOK_AUTH != "off":
         problems.append("WEBHOOK_TOKEN пуст — /vtc был бы открыт всем; без auth — только WEBHOOK_AUTH=off")
     if not CLIPBOARD_TOKEN and CLIPBOARD_AUTH != "off":
         problems.append("CLIPBOARD_TOKEN пуст; буфер обмена без auth — только CLIPBOARD_AUTH=off")
+    for name in ("WEBHOOK_AUTH", "CLIPBOARD_AUTH", "WHISPER_USE_DICTIONARY_PROMPT",
+                 "DICTIONARY_WRITABLE", "TG_WARN_FIDELITY"):
+        if globals()[name] not in ("on", "off"):
+            problems.append(f"{name}: допустимы on и off")
+    for name in ("WEBHOOK_TOKEN", "CLIPBOARD_TOKEN", "CLIPBOARD_PULL_TOKEN"):
+        if globals()[name] and not re.fullmatch(r"[!-~]+", globals()[name]):
+            problems.append(f"{name}: нужен ASCII без пробелов")
+    if WEBHOOK_TOKEN and WEBHOOK_TOKEN in (CLIPBOARD_TOKEN, CLIPBOARD_PULL_TOKEN):
+        problems.append("WEBHOOK_TOKEN должен отличаться от токенов буфера")
+    if DICTIONARY_WRITABLE == "on" and (not WEBHOOK_TOKEN or DICTIONARY_PATH != STATE_PATH.with_name("dictionary.md")):
+        problems.append("DICTIONARY_WRITABLE требует WEBHOOK_TOKEN и dictionary.md рядом с STATE_PATH")
+    if bool(TG_CHAT_ID) != bool(TG_BOT_TOKEN):
+        problems.append("задайте TG_BOT_TOKEN и TG_CHAT_ID вместе")
+    if not 0 <= HISTORY_MAX <= STATE_MAX:
+        problems.append("требуется 0 <= HISTORY_MAX <= STATE_MAX")
+    for name in ("STATE_MAX", "HISTORY_TTL", "PENDING_TTL", "MAX_AUDIO_BYTES", "MAX_CONCURRENT_JOBS",
+                 "WHISPER_TIMEOUT", "LLM_TIMEOUT", "DELIVERY_TIMEOUT", "BODY_TIMEOUT", "SHUTDOWN_GRACE",
+                 "WHISPER_PROMPT_CHARS"):
+        if globals()[name] <= 0 or (isinstance(globals()[name], float) and not math.isfinite(globals()[name])):
+            problems.append(f"{name} должен быть положительным")
+    if ALERT_QUEUE_AGE_S < 0:
+        problems.append("ALERT_QUEUE_AGE_S не может быть отрицательным")
+    try:
+        if LLM_TEMPERATURE != "off" and not 0 <= float(LLM_TEMPERATURE) <= 2:
+            raise ValueError
+    except ValueError:
+        problems.append("LLM_TEMPERATURE: off или число от 0 до 2")
+    for name in ("WHISPER_URL", "LLM_URL", "CLIPBOARD_URL", "REVIEW_PUBLIC_URL"):
+        if name == "REVIEW_PUBLIC_URL" and not REVIEW_PUBLIC_URL and TG_WARN_FIDELITY != "on":
+            continue
+        try:
+            url = urlsplit(globals()[name])
+            if (not url.hostname or url.scheme not in ("http", "https") or url.port == 0
+                    or url.username is not None or url.fragment or "\\" in url.netloc
+                    or (name == "REVIEW_PUBLIC_URL" and (url.scheme != "https" or url.path or url.query))):
+                raise ValueError
+        except ValueError:
+            problems.append(f"{name}: неверный URL")
     return problems
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _state_lock, _submission_lock
+    global _state_lock, _submission_lock, _jobs, _shutting_down
     if problems := config_problems():
         raise RuntimeError("; ".join(problems))
-    if not LLM_API_KEY:
-        log.warning("LLM_API_KEY не задан — LLM-редактор будет получать 401, доставка сломается")
+    _jobs = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+    _shutting_down = asyncio.Event()
+    _reset_stats()
     if not WEBHOOK_TOKEN:
         log.warning("WEBHOOK_AUTH=off — входящий /vtc принимается без аутентификации")
     if not CLIPBOARD_TOKEN:
@@ -419,15 +554,33 @@ async def lifespan(app: FastAPI):
             try:
                 yield
             finally:
+                _shutting_down.set()
                 sweep.cancel()
                 await asyncio.gather(sweep, return_exceptions=True)
                 # Доставки дорабатывают на живом клиенте.
                 await _drain()
     finally:
-        await asyncio.to_thread(_close_state)
+        async with _state_lock:
+            await asyncio.to_thread(_close_state)
 
 
-app = FastAPI(title="voice-to-clipboard", version="1.0", lifespan=lifespan)
+app = FastAPI(title="voice-to-clipboard", version="1.0", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def response_headers(request: Request, call_next):
+    response = await call_next(request)
+    static = request.url.path in ("/vtc/review.js", "/vtc/review.css")
+    response.headers["Cache-Control"] = "no-cache" if static else "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    if not static:
+        response.headers.add_vary_header("Authorization")
+    if response.status_code == 401:
+        response.headers["WWW-Authenticate"] = "Bearer"
+    return response
+
 
 # Сильные ссылки на fire-and-forget задачи доставки: без них event loop держит
 # лишь слабую ссылку и GC может убить задачу до завершения (footgun asyncio).
@@ -449,19 +602,31 @@ def _log_failure(task: asyncio.Task) -> None:
 
 
 async def _drain() -> None:
-    if not _background_tasks:
-        return
-    _, pending = await asyncio.wait(set(_background_tasks), timeout=SHUTDOWN_GRACE)
-    for task in pending:
-        log.warning("shutdown: %s не успела за %.0f с — отменена", task.get_name(), SHUTDOWN_GRACE)
-        task.cancel()
-    if pending:
-        await asyncio.wait(pending)
+    deadline = time.monotonic() + SHUTDOWN_GRACE
+    # В процессе завершения распознавания могут добавиться новые задачи доставки.
+    while _background_tasks:
+        _, pending = await asyncio.wait(set(_background_tasks), timeout=max(0, deadline - time.monotonic()))
+        for task in pending:
+            log.warning("shutdown: %s не успела за %.0f с — отменена", task.get_name(), SHUTDOWN_GRACE)
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending)
+
+
+def _history_bytes() -> int:
+    # Несколько карточек могут ссылаться на один raw, но после перезапуска это отдельные строки.
+    return sum(sys.getsizeof(d.raw) + sys.getsizeof(d.text) +
+               (sys.getsizeof(d.delivery_text) if d.delivery_text is not d.text else 0)
+               for d in _history.values())
+
+
+def _at_capacity() -> bool:
+    return len(_history) >= STATE_MAX or _history_bytes() >= MAX_HISTORY_BYTES
 
 
 def _remember(d: Dictation) -> None:
     _prune()
-    if len(_history) >= STATE_MAX:
+    if _at_capacity():
         raise HTTPException(503, "хранилище диктовок заполнено; заберите недоставленное или повторите позже")
     _history[d.id] = d
 
@@ -469,7 +634,8 @@ def _remember(d: Dictation) -> None:
 def _prune() -> None:
     now = time.time()
     edge = now - HISTORY_TTL
-    completed = [d for d in _history.values() if d.done.is_set() and d.delivery_done.is_set()]
+    completed = [d for d in _history.values() if d.done.is_set() and d.delivery_done.is_set()
+                 and not d.lock.locked()]
     expired = {d.id for d in completed if d.received.timestamp() <= edge}
     ordinary = [d for d in completed if d.id not in expired and not (
         d.text and _undelivered(d) and d.received.timestamp() > now - PENDING_TTL)]
@@ -479,12 +645,44 @@ def _prune() -> None:
         del _history[did]
 
 
+async def _notify(message: str) -> None:
+    try:
+        async with asyncio.timeout(8):
+            await send_telegram(message, app.state.http)
+    except Exception as e:
+        log.warning("notification: %s", type(e).__name__)
+
+
+def _check_alerts(now: float) -> None:
+    if not TG_BOT_TOKEN:
+        return
+    alerts = {}
+    if len(_history) >= STATE_MAX * 0.8 or _history_bytes() >= MAX_HISTORY_BYTES * 0.8:
+        alerts["capacity"] = (f"Хранилище диктовок близко к пределу. Записей {len(_history)}/{STATE_MAX}, "
+                              f"текстов {_history_bytes() // 1048576} МиБ.")
+    if ALERT_QUEUE_AGE_S and any(_age(d, now) >= ALERT_QUEUE_AGE_S for d in _pending_cards(now)):
+        alerts["queue"] = f"Windows не забирает диктовки более {ALERT_QUEUE_AGE_S} с."
+    for key, message in alerts.items():
+        last = _stats["last_alert"].get(key)
+        if last is None or now - last >= 6 * 3600:
+            _stats["last_alert"][key] = now
+            _fire(_notify(message))
+
+
+def _vacuum() -> None:
+    _db.execute("PRAGMA incremental_vacuum(64)").fetchall()
+
+
 async def _sweep_state() -> None:
     while True:
         await asyncio.sleep(min(STATE_SWEEP_INTERVAL, max(0.01, HISTORY_TTL)))
         _prune()
+        _check_alerts(time.time())
         try:
             await _persist()
+            async with _state_lock:
+                if _db is not None:
+                    await _commit(asyncio.to_thread(_vacuum))
         except sqlite3.Error as e:
             log.warning("state sweep: %s", type(e).__name__)
 
@@ -520,17 +718,71 @@ def _count_stage(stage: str, seconds: float) -> None:
     s["max_s"] = max(s["max_s"], seconds)
 
 
+@lru_cache(maxsize=32)
+def _read_cached(path: Path, mtime_ns: int, size: int) -> str:
+    return path.read_text(encoding="utf-8-sig")
+
+
+def _read_text(path: Path, limit: int | None = None) -> str:
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or (limit and info.st_size > limit):
+        raise ValueError("недопустимый файл или размер")
+    return _read_cached(path, info.st_mtime_ns, info.st_size)
+
+
+def _dictionary(*, required=False) -> str:
+    try:
+        if DICTIONARY_PATH.is_symlink():
+            raise ValueError("symbolic link")
+        return _read_text(DICTIONARY_PATH, DICTIONARY_LIMIT)
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as e:
+        if required:
+            raise
+        log.warning("словарь пропущен: %s", type(e).__name__)
+        return ""
+
+
+def _terms(text: str) -> list[str]:
+    return [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+
+
+def _term_key(line: str) -> str:
+    return re.split(r"\s+[—–-]\s+|[—–]", line, maxsplit=1)[0].strip()
+
+
+def _add_term(term: str) -> list[str]:
+    with _dictionary_lock:
+        current = _dictionary(required=True)
+        words = _terms(current)
+        if term.casefold() in {_term_key(line).casefold() for line in words}:
+            return words
+        updated = current.rstrip("\r\n") + ("\n" if current else "") + term + "\n"
+        if len(updated.encode()) > DICTIONARY_LIMIT:
+            raise HTTPException(413, "словарь заполнен")
+        with tempfile.NamedTemporaryFile(dir=DICTIONARY_PATH.parent, delete=False) as tmp:
+            try:
+                tmp.write(updated.encode())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp.close()
+                os.replace(tmp.name, DICTIONARY_PATH)
+            finally:
+                tmp.close()
+                Path(tmp.name).unlink(missing_ok=True)
+        _read_cached.cache_clear()
+        return [*words, term]
+
+
 def load_prompt(mode: str = "proof") -> str:
     path = PROMPT_PATH if mode == "proof" else PROMPT_PATH.with_name(f"prompt-{mode}.md")
-    prompt = path.read_text(encoding="utf-8").strip()
+    prompt = _read_text(path).strip()
     if not prompt:
         raise ValueError("пустой промпт")
-    if DICTIONARY_PATH.is_file():
-        # Строки с # — пояснения для того, кто ведёт словарь; модели они не нужны.
-        words = "\n".join(line for line in DICTIONARY_PATH.read_text(encoding="utf-8").splitlines()
-                          if line.strip() and not line.lstrip().startswith("#"))
-        if words:
-            prompt += f"\n\n{DICTIONARY_INTRO}\n{words}"
+    words = "\n".join(_terms(_dictionary()))
+    if words:
+        prompt += f"\n\n{DICTIONARY_INTRO}\n<dictionary>\n{html.escape(words, quote=False)}\n</dictionary>"
     return prompt
 
 
@@ -543,13 +795,12 @@ def _require_bearer(authorization: str | None, token: str, auth_flag: str) -> No
         raise HTTPException(status_code=401, detail="bad bearer token")
 
 
-def check_token(authorization: Annotated[str | None, Header()] = None) -> None:
+async def check_token(authorization: Annotated[str | None, Header()] = None) -> None:
     _require_bearer(authorization, WEBHOOK_TOKEN, WEBHOOK_AUTH)
 
 
-def check_clipboard_token(authorization: Annotated[str | None, Header()] = None) -> None:
-    # Слушатель на work забирает недоставленное тем же токеном, которым служба стучится к нему.
-    _require_bearer(authorization, CLIPBOARD_TOKEN, CLIPBOARD_AUTH)
+async def check_clipboard_token(authorization: Annotated[str | None, Header()] = None) -> None:
+    _require_bearer(authorization, CLIPBOARD_PULL_TOKEN or CLIPBOARD_TOKEN, CLIPBOARD_AUTH)
 
 
 def parse_options(mode: str, to: str | None, default: tuple[str, ...] = TARGETS) -> tuple[str, ...]:
@@ -559,13 +810,50 @@ def parse_options(mode: str, to: str | None, default: tuple[str, ...] = TARGETS)
         raise HTTPException(400, f"mode: одно из {', '.join(MODES)}")
     if to is None:
         return default
-    asked = {t.strip() for t in to.split(",") if t.strip()}
+    if to == "":
+        return ()
+    asked = {t.strip() for t in to.split(",")}
     if unknown := asked - set(TARGETS):
         raise HTTPException(400, f"to: неизвестные назначения {sorted(unknown)}; есть {', '.join(TARGETS)}")
     return tuple(t for t in TARGETS if t in asked)
 
 
+AUDIO_EXTENSIONS = {"audio/mp4": "m4a", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/wav": "wav",
+                    "audio/webm": "webm", "audio/flac": "flac", "audio/aac": "aac", "audio/opus": "opus"}
+
+
+def _audio_type(body: bytes, mime: str, filename: str = "") -> str:
+    if body[:4] == b"RIFF" and body[8:12] == b"WAVE":
+        return "audio/wav"
+    if body[4:8] == b"ftyp":
+        return "audio/mp4"
+    for magic, kind in ((b"OggS", "ogg"), (b"fLaC", "flac"), (b"ID3", "mpeg"), (b"\x1aE\xdf\xa3", "webm")):
+        if body.startswith(magic):
+            return "audio/" + kind
+    mime = mime.partition(";")[0].strip().lower()
+    mime = {"audio/x-wav": "audio/wav", "audio/x-m4a": "audio/mp4", "audio/mp3": "audio/mpeg",
+            "audio/x-flac": "audio/flac", "video/webm": "audio/webm", "application/ogg": "audio/ogg"}.get(mime, mime)
+    if mime in AUDIO_EXTENSIONS:
+        return mime
+    ext = Path(filename).suffix.lower()[1:]
+    return next((k for k, v in AUDIO_EXTENSIONS.items() if v == ext), "audio/mp4")
+
+
+@asynccontextmanager
+async def _body_timeout():
+    try:
+        async with asyncio.timeout(BODY_TIMEOUT):
+            yield
+    except TimeoutError:
+        raise HTTPException(408, "истекло время приёма тела запроса") from None
+
+
 async def read_audio(request: Request) -> tuple[bytes, str]:
+    async with _body_timeout():
+        return await _read_audio(request)
+
+
+async def _read_audio(request: Request) -> tuple[bytes, str]:
     """Читает аудио из запроса. Поддерживает:
     - multipart/form-data с полем `file` или `data`
     - raw body (Content-Type: audio/*)
@@ -590,67 +878,160 @@ async def read_audio(request: Request) -> tuple[bytes, str]:
         if len(data) > MAX_AUDIO_BYTES:
             raise reject(413, f"аудио превышает лимит {MAX_AUDIO_BYTES} байт")
     body = bytes(data)
-    if ctype.startswith("multipart/"):
+    del data
+    filename = ""
+    media_type, separator, params = ctype.partition(";")
+    if media_type.strip().lower().startswith("multipart/"):
         # Поток запроса уже прочитан — форма разбирается из сохранённого тела.
         async def replay() -> dict:
             return {"type": "http.request", "body": body, "more_body": False}
 
-        # Контекст закрывает временные файлы формы после чтения.
-        async with Request(request.scope, replay).form() as form:
+        # Starlette также сверяет тип с учётом регистра. В самом boundary регистр значим.
+        headers = [(key, value) for key, value in request.scope["headers"] if key.lower() != b"content-type"]
+        headers.append((b"content-type", (media_type.strip().lower() + separator + params).encode("latin-1")))
+        async with Request({**request.scope, "headers": headers}, replay).form() as form:
             upload = form.get("file") or form.get("data")
             if not isinstance(upload, UploadFile):
                 raise reject(400, "multipart: ожидается поле 'file' или 'data'",
                              f" поля={list(form.keys())!r}")
+            filename = upload.filename or ""
+            body = b""
             body = await upload.read()
-            mime = upload.content_type or "audio/mp4"
+            mime = upload.content_type or ""
     else:
         mime = ctype or "audio/mp4"
     if not body:
         raise reject(400, "пустое тело запроса")
-    return body, mime
+    return body, _audio_type(body, mime, filename)
+
+
+def _whisper_key() -> str:
+    if WHISPER_API_KEY is not None:
+        return WHISPER_API_KEY
+    whisper, llm = httpx.URL(WHISPER_URL), httpx.URL(LLM_URL)
+    if (whisper.scheme, whisper.host, whisper.port) == (llm.scheme, llm.host, llm.port):
+        return LLM_API_KEY
+    return ""
+
+
+async def _gateway(client, url, key, timeout, **kwargs):
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        async with asyncio.timeout(timeout):
+            for attempt in range(2):
+                try:
+                    r = await client.post(url, **kwargs, headers=headers,
+                                          timeout=httpx.Timeout(timeout, connect=10, pool=10, write=30))
+                    if r.status_code not in (429, 500, 502, 503, 504) or attempt:
+                        r.raise_for_status()
+                        return r
+                    delay = _retry_after(r) or 0
+                    if delay > 2:
+                        r.raise_for_status()
+                except httpx.TransportError:
+                    if attempt:
+                        raise
+                    delay = 0
+                await _pause(max(delay, min(0.3, RETRY_PAUSES[0]) if RETRY_PAUSES else 0))
+    except TimeoutError as e:
+        raise httpx.ReadTimeout("gateway deadline") from e
+
+
+def _whisper_prompt() -> str:
+    terms = (_term_key(line) for line in _terms(_dictionary()))
+    return ", ".join(dict.fromkeys(terms))[:WHISPER_PROMPT_CHARS]
 
 
 async def transcribe(audio: bytes, mime: str, client: httpx.AsyncClient) -> str:
-    ext = {"audio/mp4": "m4a", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/wav": "wav"}.get(mime, "m4a")
-    files = {"file": (f"voice.{ext}", audio, mime)}
+    mime = _audio_type(audio, mime)
+    files = {"file": (f"voice.{AUDIO_EXTENSIONS[mime]}", audio, mime)}
     data = {"model": WHISPER_MODEL}
-    # Локальный сервер распознавания может принимать запросы без авторизации.
-    headers = {"Authorization": f"Bearer {WHISPER_API_KEY}"} if WHISPER_API_KEY else {}
-    r = await client.post(WHISPER_URL, files=files, data=data,
-                          headers=headers, timeout=WHISPER_TIMEOUT)
-    r.raise_for_status()
+    if WHISPER_LANGUAGE:
+        data["language"] = WHISPER_LANGUAGE
+    if WHISPER_USE_DICTIONARY_PROMPT == "on" and (terms := await asyncio.to_thread(_whisper_prompt)):
+        data["prompt"] = terms
+    r = await _gateway(client, WHISPER_URL, _whisper_key(), WHISPER_TIMEOUT, files=files, data=data)
     body = r.json()
     text = body.get("text") if isinstance(body, dict) else None
     if not isinstance(text, str):
         raise ValueError("в ответе распознавания нет строки text")
+    if len(text) > 1024 * 1024:
+        raise ValueError("транскрипция превышает 1 млн символов")
+    text.encode("utf-8")
     return text.strip()
 
 
-async def edit_text(raw: str, prompt: str, client: httpx.AsyncClient) -> str:
-    r = await client.post(
-        LLM_URL,
-        headers={"Authorization": f"Bearer {LLM_API_KEY}"},
-        json={
-            "model": LLM_MODEL,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": raw},
-            ],
-        },
-        timeout=LLM_TIMEOUT,
-    )
-    r.raise_for_status()
+def _empty_speech(text: str) -> bool:
+    text = "".join(c for c in text if unicodedata.category(c) not in ("Cf", "Cc"))
+    text = re.sub(r"[\[(<]\s*(?:blank[_ ]audio|silence|noise|music|тишина|музыка|шум|аплодисменты)\s*[\])>]",
+                  "", text, flags=re.I)
+    return not any(c.isalnum() for c in text)
+
+
+async def edit_text(raw: str, prompt: str, client: httpx.AsyncClient, mode: str = "proof") -> str:
+    request = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": f"<transcript>{html.escape(raw, quote=False)}</transcript>"},
+        ],
+    }
+    if LLM_TEMPERATURE != "off":
+        request["temperature"] = float(LLM_TEMPERATURE)
+    r = await _gateway(client, LLM_URL, LLM_API_KEY, LLM_TIMEOUT, json=request)
     try:
         choice = r.json()["choices"][0]
-        content, finish = choice["message"]["content"], choice.get("finish_reason")
-    except (KeyError, IndexError, TypeError) as e:
-        raise ValueError(f"ответ редактора не по схеме: {e!r}") from e
-    # «length» — модель упёрлась в предел и текст обрезан, «content_filter» — отказ.
+        message, finish = choice["message"], choice.get("finish_reason")
+        if message.get("refusal"):
+            raise ValueError("редактор отказал в обработке (refusal)")
+        content = message["content"]
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        raise ValueError("ответ редактора не по схеме") from e
     if finish not in ("stop", None):
-        raise ValueError(f"редактор не закончил ответ: finish_reason={finish}")
-    if not isinstance(content, str) or not content.strip():
+        raise ValueError("редактор не закончил ответ")
+    if not isinstance(content, str):
         raise ValueError("редактор вернул пустой ответ")
+    content = re.sub(r"^\s*<think>.*?</think>[ \t]*\r?\n?", "", content, flags=re.S | re.I)
+    if re.search(r"</?think>", content, re.I):
+        raise ValueError("незавершённое рассуждение редактора")
+    if wrapped := re.fullmatch(r"\s*<transcript>(.*)</transcript>\s*", content, re.S | re.I):
+        content = html.unescape(wrapped[1])
+    if mode == "code" and (fence := re.fullmatch(r"\s*```[^\n]*\n(.*?)\r?\n```\s*", content, re.S)):
+        content = fence[1]
+    if not content.strip():
+        raise ValueError("редактор вернул пустой ответ")
+    if len(content) > 1024 * 1024:
+        raise ValueError("ответ редактора превышает 1 млн символов")
+    content.encode("utf-8")
     return content
+
+
+def check_fidelity(raw: str, text: str, mode: str) -> list[str]:
+    warnings = []
+    patterns = (
+        (r"\b(?:не|нет|ни|нельзя|без|никогда|никто|невозможно|no|not)\b|--no-", "Изменились отрицания"),
+        (r"[+−–-]?\d+(?:[.,:]\d+)*|[%₽$€]|\b(?:тыс\w*|млн|миллион\w*|млрд|миллиард\w*)\b",
+         "Проверьте числа, знаки и суммы"),
+        (r"\b(?:январ|феврал|март|апрел|ма[йяею]|ию[нл]|август|сентябр|октябр|ноябр|декабр|"
+         r"понедельник|вторник|сред[ауыое]|четверг|пятниц|суббот|воскресен)\w*", "Проверьте даты"),
+    )
+    for pattern, warning in patterns:
+        if Counter(re.findall(pattern, raw.lower())) != Counter(re.findall(pattern, text.lower())):
+            warnings.append(warning)
+    if len(raw) > 80 and not 0.6 <= len(text) / len(raw) <= 2.5:
+        warnings.append("Сильно изменилась длина текста")
+    return warnings
+
+
+def _unsafe_edit(raw: str, text: str, prompt: str, mode: str) -> bool:
+    if len(text) > max(500, len(raw) * 3.5) or (
+            mode in ("proof", "verbatim") and len(raw) > 80 and len(text) < len(raw) * 0.3):
+        return True
+    system, _, dictionary = prompt.partition("<dictionary>")
+    return any(s in text and s not in raw for s in (
+        *[line.strip() for line in system.splitlines() if len(line.strip()) >= 24],
+        *[html.unescape(line.strip()) for line in dictionary.splitlines() if line.strip()],
+        "<dictionary>", "</dictionary>"))
 
 
 async def run_stage(d: Dictation, stage: str, coro):
@@ -674,13 +1055,27 @@ def append_note(text: str, received: datetime) -> None:
     NOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
     # Метка — время приёма, а не записи: быстрая поздняя диктовка может лечь в журнал
     # раньше медленной ранней, а по меткам виден настоящий порядок.
+    fence = ""
+    for line in text.splitlines():
+        if match := re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line):
+            marker, tail = match.groups()
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not tail.strip():
+                fence = ""
+    if fence:
+        text += "\n" + fence
     block = f"{received:%Y.%m.%d %H:%M:%S}\n{text}\n\n"
-    with NOTES_FILE.open("a", encoding="utf-8") as f:
-        f.write(block)
-    try:
-        os.chown(NOTES_FILE, NOTES_OWNER_UID, NOTES_OWNER_GID)
-    except OSError:  # владелец — удобство NextCloud; текст уже записан
-        pass
+    with _note_lock, os.fdopen(_regular_file(NOTES_FILE, os.O_APPEND | os.O_WRONLY, 0o640),
+                               "a", encoding="utf-8", newline="\n") as f:
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.write(block)
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError as e:
+            raise DeliveryError("uncertain: запись журнала не подтверждена") from e
 
 
 def _units(s: str) -> int:
@@ -754,12 +1149,18 @@ def _split_legacy_message(text: str, limit: int) -> list[str]:
     return parts
 
 
-def _telegram_parts(text: str, legacy: bool) -> list[str]:
+def _telegram_parts(text: str, legacy: bool, fixed: bool = False) -> list[str]:
     if legacy:
         return _split_legacy_message(text, TG_LIMIT - 10)
     if _units(text) <= TG_LIMIT:
         return [text]
-    return split_message(text, TG_LIMIT - 10)
+    reserve = 10 if fixed else len("(1/1) ")
+    while True:
+        parts = split_message(text, TG_LIMIT - reserve)
+        needed = len(f"({len(parts)}/{len(parts)}) ")
+        if fixed or needed <= reserve:
+            return parts
+        reserve = needed
 
 
 def _retry_after(r: httpx.Response) -> float | None:
@@ -769,6 +1170,16 @@ def _retry_after(r: httpx.Response) -> float | None:
         return float(r.json()["parameters"]["retry_after"])
     except (ValueError, KeyError, TypeError):
         return None
+
+
+async def _pause(delay: float) -> None:
+    if delay <= 0:
+        return
+    try:
+        await asyncio.wait_for(_shutting_down.wait(), delay)
+    except TimeoutError:
+        return
+    raise asyncio.CancelledError
 
 
 async def post_retrying(client: httpx.AsyncClient, url: str, *, retry_transport: bool = True,
@@ -792,7 +1203,7 @@ async def post_retrying(client: httpx.AsyncClient, url: str, *, retry_transport:
                 if wait > RETRY_AFTER_MAX:
                     return r
                 pause = max(pause, wait)
-        await asyncio.sleep(pause)
+        await _pause(pause)
 
 
 async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | None = None) -> str | None:
@@ -800,8 +1211,9 @@ async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | Non
         return "skipped: TG_BOT_TOKEN не задан"
     if not TG_CHAT_ID:
         return "skipped: TG_CHAT_ID не задан"
-    # Запас под номер части «(123/123) ». Старые отправки продолжаются с теми же границами.
-    parts = await asyncio.to_thread(_telegram_parts, text, d is not None and d.telegram_layout == 0)
+    # При возобновлении сохраняются и границы, и добавленная при первом запуске ссылка.
+    layout = d.telegram_layout if d else 2
+    parts = await asyncio.to_thread(_telegram_parts, text + (d.telegram_footer if d else ""), layout == 0, layout == 1)
     for i, part in enumerate(parts, 1):
         if d is not None and i <= d.telegram_sent:
             continue
@@ -809,6 +1221,7 @@ async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | Non
             part = f"({i}/{len(parts)}) {part}"
         if d is not None:
             # До отправки: авария между запросом и записью ответа имеет неизвестный исход.
+            was_uncertain = d.telegram_uncertain or "telegram" in d.uncertain_targets
             await _persist_telegram(d, d.telegram_sent, True)
         try:
             r = await post_retrying(
@@ -820,9 +1233,9 @@ async def send_telegram(text: str, client: httpx.AsyncClient, d: Dictation | Non
             raise DeliveryError(f"uncertain: часть {i}/{len(parts)}, ответ потерян") from e
         if not r.is_success:
             if d is not None and r.status_code < 500:
-                await _persist_telegram(d, d.telegram_sent, False)
+                await _persist_telegram(d, d.telegram_sent, was_uncertain)
             # Следующие части не шлём: порядок важнее полноты.
-            raise DeliveryError(f"часть {i}/{len(parts)}: HTTP {r.status_code} {r.text[:150]}")
+            raise DeliveryError(f"часть {i}/{len(parts)}: HTTP {r.status_code}")
         try:
             accepted = r.json().get("ok") is True
         except (ValueError, AttributeError):
@@ -852,11 +1265,20 @@ async def send_clipboard(text: str, d: Dictation, client: httpx.AsyncClient) -> 
         headers["Authorization"] = f"Bearer {CLIPBOARD_TOKEN}"
     # seq — порядок приёма: слушатель не даст поздно доставленной ранней диктовке затереть
     # более свежую и ответит applied=false.
-    r = await post_retrying(client, CLIPBOARD_URL, content=body, headers=headers)
+    listener = _stats["windows_listener"]
+    try:
+        r = await post_retrying(client, CLIPBOARD_URL, content=body, headers=headers)
+    except httpx.TransportError as e:
+        listener["last_push_status"] = "timeout" if isinstance(e, httpx.TimeoutException) else "connect_error"
+        raise
+    finally:
+        listener["last_push_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    listener["last_push_status"] = str(r.status_code) if not r.is_success else "invalid_reply"
     if not r.is_success:
-        raise DeliveryError(f"HTTP {r.status_code} {r.text[:150]}")
+        raise DeliveryError(f"HTTP {r.status_code}")
     media_type = r.headers.get("content-type", "").partition(";")[0].strip().lower()
     if r.status_code == 200 and media_type in ("", "text/plain") and r.content == b"OK":
+        listener["last_push_status"] = "ok"
         return None  # подтверждение старого слушателя
     try:
         reply = r.json() if media_type == "application/json" else None
@@ -864,10 +1286,13 @@ async def send_clipboard(text: str, d: Dictation, client: httpx.AsyncClient) -> 
         reply = None
     if isinstance(reply, dict) and reply.get("ok") is True:
         if reply.get("applied") is True:
+            listener["last_push_status"] = "ok"
             return None
         if reply.get("applied") is False and reply.get("reason") == "stale":
+            listener["last_push_status"] = "stale"
             return "stale"
         if reply.get("applied") is False and reply.get("reason") == "history":
+            listener["last_push_status"] = "stored"
             return "stored"
     raise DeliveryError("нет подтверждения слушателя буфера")
 
@@ -883,15 +1308,24 @@ async def deliver(d: Dictation, text: str, client: httpx.AsyncClient,
     }
 
     async def run(target: str) -> None:
+        status = "cancelled"
         try:
-            d.delivery[target] = await senders[target]() or "ok"
+            status = await senders[target]() or "ok"
         except asyncio.CancelledError:
-            d.delivery[target] = "cancelled"
             raise
-        except Exception as e:  # сбой одного назначения не трогает остальные
-            d.delivery[target] = f"failed: {e!r}"[:200]
+        except Exception as e:
+            detail = str(e) if isinstance(e, DeliveryError) else type(e).__name__
+            status = f"failed: {detail}"[:200]
+            if detail.startswith("uncertain:") or (target == "telegram" and d.telegram_uncertain):
+                status = "uncertain: " + detail.removeprefix("uncertain: ")
         finally:
-            await _persist(d)
+            async with d.lock:
+                if status in ("ok", "stale", "stored"):
+                    d.uncertain_targets.discard(target)
+                elif status.startswith(("cancelled", "uncertain")):
+                    d.uncertain_targets.add(target)
+                d.delivery[target] = status
+                await _persist(d)
 
     try:
         outcomes = await asyncio.gather(*(run(t) for t in TARGETS if t in targets), return_exceptions=True)
@@ -899,15 +1333,23 @@ async def deliver(d: Dictation, text: str, client: httpx.AsyncClient,
             if isinstance(outcome, Exception):
                 log.warning("%s delivery state: %s", d.id, type(outcome).__name__)
     finally:
-        d.delivery_done.set()
-        d.resending = False
-        await _persist(d)
-        for target in (targets if resume else TARGETS):
-            _stats["delivery"][target][d.delivery[target].split(":")[0]] += 1
-        log.info("%s delivery %s", d.id, " ".join(f"{t}={d.delivery[t]}" for t in TARGETS))
+        async with d.lock:
+            snapshot = dict(d.delivery)
+            try:
+                await _persist(d, delivery_done=True)
+            finally:
+                for target in (targets if resume else TARGETS):
+                    _stats["delivery"][target][snapshot[target].split(":")[0]] += 1
+                log.info("%s delivery %s", d.id, " ".join(f"{t}={snapshot[t]}" for t in TARGETS))
+                d.delivery_done.set()
+                d.resending = False
 
 
 async def _prepare_delivery(d: Dictation, text: str, targets: tuple[str, ...], *, resume: bool = False) -> None:
+    if not resume:
+        d.warnings.extend(check_fidelity(d.raw, text, d.mode) if d.raw and not d.error else [])
+        if d.warnings and TG_WARN_FIDELITY == "on" and REVIEW_PUBLIC_URL:
+            d.telegram_footer = f"\n\n⚠ Проверьте текст {REVIEW_PUBLIC_URL}/vtc/{d.id}/review"
     d.delivery_text = text
     d.delivery_done.clear()
     for target in TARGETS:
@@ -920,7 +1362,7 @@ async def _prepare_delivery(d: Dictation, text: str, targets: tuple[str, ...], *
     await _persist(d, done=True)
 
 
-def _internal_error(d: Dictation, error: Exception) -> None:
+def _internal_error(d: Dictation, error: BaseException) -> None:
     if not d.error or d.error["stage"] != "internal":
         _stats["errors"]["internal"] += 1
     d.error = {"stage": "internal", "status": 500, "detail": "внутренняя ошибка"}
@@ -937,17 +1379,17 @@ async def _finish(d: Dictation, client: httpx.AsyncClient, text: str | None = No
             await _persist(d, done=True)
         else:
             # Результат и весь план фиксируются до первого обращения к получателю.
-            await _prepare_delivery(d, text, targets)
-    except asyncio.CancelledError:
-        d.delivery_done.set()
+            async with d.lock:
+                await _prepare_delivery(d, text, targets)
+    except (asyncio.CancelledError, Exception) as e:
+        if not d.plan_saved:
+            d.delivery_text = None
+            _internal_error(d, e)
         for target in targets:
-            d.delivery[target] = "cancelled"
-        raise
-    except Exception as e:
-        for target in targets:
-            d.delivery[target] = "failed: план доставки не сохранён"
+            d.delivery[target] = "cancelled" if d.plan_saved else "uncommitted"
         d.delivery_done.set()
-        _internal_error(d, e)
+        if isinstance(e, asyncio.CancelledError):
+            raise
     else:
         if targets:
             _fire(deliver(d, text, client, targets), name=f"deliver {d.id}")
@@ -963,32 +1405,48 @@ async def _ready_text(d: Dictation, text: str, client: httpx.AsyncClient) -> Non
     await _finish(d, client, text, d.targets)
 
 
+async def _edit_version(d: Dictation, client: httpx.AsyncClient) -> None:
+    try:
+        await _jobs.acquire()
+    except asyncio.CancelledError:
+        await _finish(d, client)
+        raise
+    try:
+        await handle(d, client)
+    finally:
+        _jobs.release()
+
+
 async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = None,
-                 mime: str = "") -> None:
+                 mime: str = "", *, saved: bool = False) -> None:
     """Распознавание (если пришло аудио), редактура, запуск доставок; итог — в карточке."""
     text = None
     targets = ()
     try:
-        await _persist(d)
+        if not saved:
+            await _persist(d)
         if audio is not None:
             d.raw = await run_stage(d, "asr", transcribe(audio, mime, client))
             await _persist(d)
             log.info("%s asr: %d chars за %.1f с", d.id, len(d.raw), d.timings["asr"])
-        if not d.raw:
+        if not d.raw or (audio is not None and _empty_speech(d.raw)):
             # Тишина или шум: редактору нечего править, назначения не трогаем.
             raise StageError("asr", 422, "речь не распознана")
         try:
             prompt = await asyncio.to_thread(load_prompt, d.mode)
         except (OSError, UnicodeError, ValueError) as e:  # промпт или словарь не раскатан или испорчен
             raise StageError("prompt", 500, "промпт не прочитан") from e
-        edited = await run_stage(d, "llm", edit_text(d.raw, prompt, client))
+        edited = await run_stage(d, "llm", edit_text(d.raw, prompt, client, d.mode))
         d.text = edited if d.mode == "code" else edited.strip()
         log.info("%s llm: %d chars за %.1f с", d.id, len(d.text), d.timings["llm"])
         text, targets = d.text, d.targets
+        if _unsafe_edit(d.raw, text, prompt, d.mode):
+            d.warnings.append("Подозрительный ответ редактора. Автоматическая доставка остановлена.")
+            targets = ()
     except StageError as e:
         d.error = {"stage": e.stage, "status": e.status, "detail": e.detail}
         _stats["errors"][e.stage] += 1
-        log.error("%s %s: %s (%r)", d.id, e.stage, e.detail, e.__cause__)
+        log.error("%s %s: %r", d.id, e.stage, e.detail)
         if e.stage == "llm":
             # Распознанное не теряется: в Telegram и журнал — с пометкой, что текст без
             # правки; в буфер — нет, сырая речь не выдаётся за отредактированный текст.
@@ -1000,13 +1458,22 @@ async def handle(d: Dictation, client: httpx.AsyncClient, audio: bytes | None = 
         await _finish(d, client, text, targets)
 
 
-def _reply(d: Dictation) -> JSONResponse:
+def _reply(d: Dictation, replayed: bool = False) -> JSONResponse:
+    response = _result(d)
+    response.headers["Idempotency-Replayed"] = str(replayed).lower()
+    return response
+
+
+def _result(d: Dictation) -> JSONResponse:
     if d.error:
         body = {"ok": False, "id": d.id, "stage": d.error["stage"], "error": d.error["detail"]}
         if d.raw:
             body["raw"] = d.raw
         return JSONResponse(body, status_code=d.error["status"])
-    return JSONResponse({"ok": True, "id": d.id, "text": d.text, "mode": d.mode, "to": list(d.targets)})
+    body = {"ok": True, "id": d.id, "text": d.text, "mode": d.mode, "to": list(d.targets)}
+    if d.warnings:
+        body["warnings"] = d.warnings
+    return JSONResponse(body)
 
 
 def _binding_error(d: Dictation, error: sqlite3.Error) -> JSONResponse:
@@ -1019,7 +1486,7 @@ def _new(mode: str, targets: tuple[str, ...], *, clipboard_text: str | None = No
     global _last_seq
     seq = max(_last_seq + 1, time.time_ns() // 1000)
     d = Dictation(uuid.uuid4().hex[:12], seq, datetime.fromtimestamp(time.time()).astimezone(), mode, targets,
-                  telegram_layout=1, **kw)
+                  telegram_layout=2, **kw)
     if clipboard_text is not None and "clipboard" in targets:
         if len(_clipboard_payload(clipboard_text, d)) > MAX_CLIPBOARD_BYTES:
             raise HTTPException(413, _clipboard_limit())
@@ -1029,29 +1496,47 @@ def _new(mode: str, targets: tuple[str, ...], *, clipboard_text: str | None = No
     return d
 
 
+def _check_ready() -> None:
+    if (_db is None or _db.execute("PRAGMA query_only").fetchone()[0]
+            or not _db.execute("SELECT 1 FROM sequence").fetchone()):
+        raise sqlite3.OperationalError("state not ready")
+    for mode in MODES:
+        load_prompt(mode)
+
+
 @app.get("/vtc/health")
-async def health() -> dict:
-    chars = {m: len(await asyncio.to_thread(load_prompt, m)) for m in MODES}
-    return {"ok": True, "prompt_chars": chars}
+async def health() -> JSONResponse:
+    _prune()
+    ready = not _at_capacity() and not _shutting_down.is_set()
+    try:
+        if ready:
+            async with _state_lock:
+                await _commit(asyncio.to_thread(_check_ready))
+    except (sqlite3.Error, OSError, ValueError):
+        ready = False
+    return JSONResponse({"ok": ready}, status_code=200 if ready else 503)
 
 
 @app.get("/vtc/stats")
 async def stats(_auth: None = Depends(check_token)) -> dict:
     _prune()
-    await _persist()
     now = time.time()
     queue = _pending_cards(now)
     stages = {s: {"count": v["count"], "avg_s": round(v["total_s"] / v["count"], 2), "max_s": v["max_s"]}
               for s, v in _stats["stages"].items()}
     return {"since": _stats["since"], "dictations": _stats["dictations"], "errors": _stats["errors"],
             "stages": stages, "delivery": _stats["delivery"],
+            "windows_listener": _stats["windows_listener"],
             "storage": {"used": len(_history), "max": STATE_MAX,
+                        "text_bytes": _history_bytes(), "max_text_bytes": MAX_HISTORY_BYTES,
                         "fill_ratio": len(_history) / STATE_MAX if STATE_MAX > 0 else None},
             "clipboard_queue": {"size": len(queue), "oldest_age_s": max(
                 (_age(d, now) for d in queue), default=None)}}
 
 
 def _undelivered(d: Dictation) -> bool:
+    if d.error and d.error["stage"] in ("internal", "interrupted"):
+        return False
     return d.delivery.get("clipboard", "").startswith(("failed", "cancelled", "uncertain", "over_limit"))
 
 
@@ -1065,14 +1550,15 @@ def _pending_cards(now: float) -> list[Dictation]:
 
 
 def _resend_targets(d: Dictation) -> tuple[str, ...]:
-    if not d.done.is_set() or not d.delivery_done.is_set():
+    if (not d.done.is_set() or not d.delivery_done.is_set() or
+            (d.error and d.error["stage"] in ("internal", "interrupted"))):
         return ()
     return tuple(t for t in d.targets if d.delivery.get(t, "").startswith(("failed", "cancelled", "uncertain")))
 
 
 def _resend_uncertain(d: Dictation) -> bool:
     targets = _resend_targets(d)
-    return ((d.telegram_uncertain and "telegram" in targets) or
+    return (bool(d.uncertain_targets.intersection(targets)) or (d.telegram_uncertain and "telegram" in targets) or
             any(d.delivery[t].startswith(("cancelled", "uncertain")) for t in targets))
 
 
@@ -1092,10 +1578,10 @@ def _recent_state(d: Dictation) -> str:
 @app.get("/vtc/recent")
 async def recent(_auth: None = Depends(check_token)) -> JSONResponse:
     _prune()
-    await _persist()
     now = time.time()
     items = [{"id": d.id, "source": d.source, "received": d.received.isoformat(timespec="seconds"),
-              "mode": d.mode, "state": _recent_state(d),
+              "mode": d.mode, "state": _recent_state(d), "has_warnings": bool(d.warnings),
+              "preview": " ".join((d.text or d.raw or "")[:64].split())[:60],
               "expires_in_s": max(0, round(HISTORY_TTL - (now - d.received.timestamp())))
               if d.done.is_set() and d.delivery_done.is_set() else None}
              for d in reversed(_history.values())]
@@ -1103,37 +1589,80 @@ async def recent(_auth: None = Depends(check_token)) -> JSONResponse:
 
 
 @app.get("/vtc/clipboard/pending")
-async def clipboard_pending(_auth: None = Depends(check_clipboard_token)) -> dict:
+async def clipboard_pending(request: Request, _auth: None = Depends(check_clipboard_token)) -> dict:
     """Диктовки, не дошедшие до буфера за PENDING_TTL, по порядку приёма. Отдаются, пока
     слушатель не подтвердит их: ответ может не дойти, слушатель — упасть до записи в историю.
     Класть ли их в буфер, решает слушатель."""
     _prune()
-    await _persist()
+    quiet = request.headers.get("X-VTC-Quiet")
+    _stats["windows_listener"].update(last_poll_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                                      quiet={"0": False, "1": True}.get(quiet))
     now = time.time()
-    items = [{"id": d.id, "seq": d.seq, "age_s": _age(d, now), "text": d.text} for d in _pending_cards(now)]
+    # При старте Windows применяет последнюю запись. Она должна попасть в первый пакет.
+    items = []
+    remaining = MAX_PENDING_BYTES
+    for d in reversed(_pending_cards(now)):
+        remaining -= len(json.dumps(d.text, ensure_ascii=False).encode()) + 128
+        if remaining < 0 and items:
+            break
+        items.append({"id": d.id, "seq": d.seq, "age_s": _age(d, now), "text": d.text})
+    items.reverse()
     if items:
         log.info("clipboard pending: слушателю отдано %s", ",".join(i["id"] for i in items))
     return {"items": items}
 
 
+def _write_ack(rows: list[tuple]) -> None:
+    with _db:
+        for payload, uncertain, did in rows:
+            if _db.execute("UPDATE dictations SET data=? WHERE id=?", (payload, did)).rowcount != 1:
+                raise sqlite3.OperationalError("missing delivery plan")
+            _db.execute("UPDATE delivery_state SET uncertain_targets=? WHERE id=?", (uncertain, did))
+
+
 @app.delete("/vtc/clipboard/pending")
 async def clipboard_ack(ids: str, _auth: None = Depends(check_clipboard_token)) -> dict:
-    """Подтверждение слушателя: эти диктовки (id через запятую) он записал в историю, и больше
-    они не отдаются."""
-    acked = []
-    for did in ids.split(","):
-        if (d := _history.get(did)) and _undelivered(d):
-            previous = d.delivery["clipboard"]
-            d.delivery["clipboard"] = "handed"
-            try:
-                await _persist(d)
-            except sqlite3.Error:
-                d.delivery["clipboard"] = previous
-                raise HTTPException(503, "не удалось сохранить подтверждение") from None
-            acked.append(did)
-    if acked:
-        log.info("clipboard pending: слушатель взял %s", ",".join(acked))
+    cards = {did: _history[did] for did in ids.split(",") if did in _history}
+    async with AsyncExitStack() as stack:
+        for did in sorted(cards):
+            await stack.enter_async_context(cards[did].lock)
+        batch = [d for d in cards.values() if _history.get(d.id) is d and _undelivered(d)]
+        if not batch:
+            return {"acked": []}
+
+        async def commit():
+            rows = [(_payload(d, handed=True), json.dumps(sorted(d.uncertain_targets - {"clipboard"})), d.id)
+                    for d in batch]
+            await asyncio.to_thread(_write_ack, rows)
+            for d in batch:
+                d.delivery["clipboard"] = "handed"
+                d.uncertain_targets.discard("clipboard")
+            _stats["delivery"]["clipboard"]["handed"] += len(batch)
+
+        try:
+            async with _state_lock:
+                if _db is None:
+                    raise sqlite3.OperationalError("state closed")
+                await _commit(commit())
+        except sqlite3.Error:
+            raise HTTPException(503, "не удалось сохранить подтверждение") from None
+    acked = [d.id for d in batch]
+    log.info("clipboard pending: слушатель взял %s", ",".join(acked))
     return {"acked": acked}
+
+
+def _accepted(d: Dictation, replayed: bool) -> JSONResponse:
+    return JSONResponse({"ok": True, "id": d.id}, status_code=202,
+                        headers={"Idempotency-Replayed": str(replayed).lower(), "Location": f"/vtc/{d.id}"})
+
+
+async def _process_audio(d: Dictation, client: httpx.AsyncClient, audio: bytes, mime: str, background: bool):
+    try:
+        await handle(d, client, audio, mime, saved=True)
+        if background and d.error and d.error["stage"] in ("asr", "prompt") and TG_BOT_TOKEN:
+            _fire(_notify(f"Диктовка {d.id} не обработана. Этап {d.error['stage']}."))
+    finally:
+        _jobs.release()
 
 
 @app.post("/vtc")
@@ -1141,42 +1670,64 @@ async def process(
     request: Request,
     mode: str = "proof",
     to: str | None = None,
+    wait: bool = True,
     idempotency_key: Annotated[str | None, Header()] = None,
     _auth: None = Depends(check_token),
 ) -> JSONResponse:
     targets = parse_options(mode, to)
+    idempotency_key = (idempotency_key or "").strip() or None
     started = time.monotonic()
-    audio, mime = await read_audio(request)
-    digest = hashlib.sha256(audio).hexdigest()
-    async with _submission_lock:
-        prev = _find_retry(idempotency_key, digest, mode, targets)
+    if _jobs.locked():
+        raise HTTPException(503, "все обработчики заняты, повторите позже", headers={"Retry-After": "5"})
+    await _jobs.acquire()
+    handed_off = False
+    try:
+        audio, mime = await read_audio(request)
+        digest = hashlib.sha256(audio).hexdigest()
+        async with _submission_lock:
+            prev = _find_retry(idempotency_key, digest, mode, targets)
+            if prev is None:
+                d = _new(mode, targets, audio_sha256=digest, key=idempotency_key)
+                d.timings["receive"] = round(time.monotonic() - started, 2)
+                _count_stage("receive", d.timings["receive"])
+                log.info("%s recv audio=%d bytes mime=%r mode=%s to=%s",
+                         d.id, len(audio), mime, mode, ",".join(targets) or "-")
+                try:
+                    await _persist(d)
+                except (sqlite3.Error, asyncio.CancelledError) as e:
+                    _internal_error(d, e)
+                    d.done.set()
+                    d.delivery_done.set()
+                    if isinstance(e, asyncio.CancelledError):
+                        raise
+                    return _reply(d)
+            elif prev.key is None and idempotency_key is not None:
+                try:
+                    async with prev.lock:
+                        await _persist(prev, bound_key=idempotency_key)
+                except sqlite3.Error as e:
+                    return _binding_error(prev, e)
         if prev is None:
-            d = _new(mode, targets, audio_sha256=digest, key=idempotency_key)
-        elif prev.key is None and idempotency_key is not None:
-            try:
-                await _persist(prev, bound_key=idempotency_key)
-            except sqlite3.Error as e:
-                return _binding_error(prev, e)
-    if prev is not None:
-        log.info("%s повтор отправки — ответ прежней обработки", prev.id)
-        await prev.done.wait()
-        response = _reply(prev)
-        response.headers["Idempotency-Replayed"] = "true"
-        return response
-    d.timings["receive"] = round(time.monotonic() - started, 2)
-    _count_stage("receive", d.timings["receive"])
-    log.info("%s recv audio=%d bytes mime=%s mode=%s to=%s",
-             d.id, len(audio), mime, mode, ",".join(targets) or "-")
-    await handle(d, request.app.state.http, audio, mime)
-    response = _reply(d)
-    response.headers["Idempotency-Replayed"] = "false"
-    return response
+            job = _process_audio(d, request.app.state.http, audio, mime, not wait)
+            handed_off = True
+            if not wait:
+                _fire(job, name=f"process {d.id}")
+                return _accepted(d, False)
+            await job
+            return _reply(d)
+    finally:
+        if not handed_off:
+            _jobs.release()
+    del audio
+    if not wait:
+        return _accepted(prev, True)
+    await prev.done.wait()
+    return _reply(prev, True)
 
 
 async def _card(did: str) -> Dictation:
     _prune()
     if (d := _history.get(did)) is None:
-        await _persist()
         raise HTTPException(404, "нет такой диктовки (или истёк срок хранения)")
     return d
 
@@ -1189,7 +1740,8 @@ async def review_page() -> FileResponse:
         "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; "
-                                   "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+                                   "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                                   "object-src 'none'; form-action 'none'",
     })
 
 
@@ -1203,10 +1755,45 @@ async def review_style() -> FileResponse:
     return FileResponse(Path(__file__).with_name("review.css"), media_type="text/css")
 
 
+def _check_dictionary():
+    if DICTIONARY_WRITABLE != "on" or not WEBHOOK_TOKEN:
+        raise HTTPException(404, "редактирование словаря выключено")
+
+
+@app.get("/vtc/dictionary")
+async def dictionary(_auth: None = Depends(check_token)) -> dict:
+    _check_dictionary()
+    try:
+        return {"items": _terms(await asyncio.to_thread(_dictionary, required=True))}
+    except (OSError, ValueError):
+        raise HTTPException(503, "словарь недоступен") from None
+
+
+@app.post("/vtc/dictionary")
+async def dictionary_add(request: Request, _auth: None = Depends(check_token)) -> dict:
+    _check_dictionary()
+    body = bytearray()
+    async with _body_timeout():
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > 2048:
+                raise HTTPException(413, "слишком длинная запись")
+    try:
+        term = json.loads(body.decode("utf-8"))["term"]
+        if (not isinstance(term, str) or not term.strip() or len(term) > 120 or not term.isprintable()
+                or any(c in term for c in "#<>")):
+            raise ValueError
+    except (TypeError, KeyError, ValueError):
+        raise HTTPException(422, "нужна одна строка до 120 символов без # и тегов") from None
+    try:
+        return {"items": await asyncio.to_thread(_add_term, term.strip())}
+    except (OSError, ValueError):
+        raise HTTPException(503, "не удалось обновить словарь") from None
+
+
 @app.get("/vtc/{did}")
 async def card(did: str, _auth: None = Depends(check_token)) -> dict:
     d = await _card(did)
-    await _persist()
     return d.card()
 
 
@@ -1239,10 +1826,13 @@ async def redo(
 ) -> JSONResponse:
     """Повтор без аудио: прежний текст — в выбранные назначения; с edit=1 или другим
     режимом — сначала заново через редактор."""
+    idempotency_key = (idempotency_key or "").strip() or None
+    normalized = parse_options("proof" if mode is None else mode, to)
+    to = ",".join(normalized) if to is not None else None
     digest = _operation_digest(did, mode, to, edit) if idempotency_key is not None else None
     if prev := _find_operation("redo", idempotency_key, digest):
         await prev.done.wait()
-        return _reply(prev)
+        return _reply(prev, True)
     src = await _card(did)
     if not src.done.is_set():
         raise HTTPException(409, "диктовка ещё обрабатывается")
@@ -1258,14 +1848,14 @@ async def redo(
                 and (prev.mode, prev.targets, prev.redo_edit) == (mode, targets, needs_edit)
                 and not prev.delivery_done.is_set()):
             await prev.done.wait()
-            return _reply(prev)
+            return _reply(prev, True)
     d = _new(mode, targets, source=src.id, raw=src.raw, redo_edit=needs_edit,
              operation="redo", key=idempotency_key, operation_digest=digest,
              clipboard_text=src.text if not needs_edit else None)
     log.info("%s redo %s mode=%s to=%s edit=%s", d.id, src.id, mode, ",".join(targets) or "-", edit)
     client = request.app.state.http
     if needs_edit:
-        await handle(d, client)
+        await _edit_version(d, client)
     else:
         await _ready_text(d, src.text, client)
     return _reply(d)
@@ -1277,6 +1867,11 @@ class Revision(BaseModel):
 
 
 async def read_revision(request: Request) -> Revision:
+    async with _body_timeout():
+        return await _read_revision(request)
+
+
+async def _read_revision(request: Request) -> Revision:
     length = request.headers.get("content-length", "")
     if length.isdigit() and int(length) > MAX_REVISION_BYTES:
         raise HTTPException(413, "правка превышает лимит тела запроса")
@@ -1300,10 +1895,12 @@ async def revise(did: str, request: Request, to: str = "", _auth: None = Depends
     value = revision.raw if revision.raw is not None else revision.text
     if not value.strip():
         raise HTTPException(400, "исправленный текст пуст")
+    idempotency_key = (idempotency_key or "").strip() or None
+    to = ",".join(parse_options("proof", to))
     digest = _operation_digest(did, to, revision.raw, revision.text) if idempotency_key is not None else None
     if prev := _find_operation("revise", idempotency_key, digest):
         await prev.done.wait()
-        return _reply(prev)
+        return _reply(prev, True)
     src = await _card(did)
     if not src.done.is_set():
         raise HTTPException(409, "диктовка ещё обрабатывается")
@@ -1311,8 +1908,9 @@ async def revise(did: str, request: Request, to: str = "", _auth: None = Depends
     d = _new(src.mode, targets, source=src.id, operation="revise", key=idempotency_key,
              operation_digest=digest, clipboard_text=revision.text,
              raw=revision.raw if revision.raw is not None else src.raw)
+    log.info("%s revise %s to=%s", d.id, src.id, to or "-")
     if revision.raw is not None:
-        await handle(d, request.app.state.http)
+        await _edit_version(d, request.app.state.http)
     else:
         await _ready_text(d, revision.text, request.app.state.http)
     return _reply(d)
@@ -1322,6 +1920,17 @@ async def revise(did: str, request: Request, to: str = "", _auth: None = Depends
 async def resend(did: str, request: Request, confirm_uncertain: bool = False,
                  _auth: None = Depends(check_token)) -> dict:
     d = await _card(did)
+    if d.resending:
+        return d.card()
+    if not d.delivery_done.is_set():
+        raise HTTPException(409, "обработка или доставка ещё выполняется")
+    async with d.lock:
+        if _history.get(did) is not d:
+            raise HTTPException(404, "диктовка удалена")
+        return await _resend(d, request, confirm_uncertain)
+
+
+async def _resend(d: Dictation, request: Request, confirm_uncertain: bool) -> dict:
     if d.resending:
         return d.card()
     if not d.done.is_set() or not d.delivery_done.is_set():
@@ -1334,18 +1943,16 @@ async def resend(did: str, request: Request, confirm_uncertain: bool = False,
     if _resend_uncertain(d) and not confirm_uncertain:
         raise HTTPException(409, "исход прошлой доставки неизвестен; возможны дубли, confirm_uncertain=1")
     d.resending = True
-    previous = dict(d.delivery)
+    previous = {t: d.delivery[t] for t in targets}
     try:
         await _prepare_delivery(d, d.delivery_text, targets, resume=True)
-    except sqlite3.Error:
+    except (sqlite3.Error, asyncio.CancelledError) as e:
         d.resending = False
         d.delivery_done.set()
-        d.delivery = previous
+        d.delivery.update(previous)
+        if isinstance(e, asyncio.CancelledError):
+            raise
         raise HTTPException(503, "не удалось сохранить план доставки") from None
-    except asyncio.CancelledError:
-        d.resending = False
-        d.delivery_done.set()
-        d.delivery = previous
-        raise
+    log.info("%s resend to=%s", d.id, ",".join(targets))
     _fire(deliver(d, d.delivery_text, request.app.state.http, targets, resume=True), name=f"resend {d.id}")
     return d.card()

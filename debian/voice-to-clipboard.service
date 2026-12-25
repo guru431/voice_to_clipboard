@@ -5,14 +5,17 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-User=www-data
-Group=www-data
+User=vtc
+Group=vtc
 StateDirectory=voice_to_clipboard
 StateDirectoryMode=0700
 UMask=0077
 WorkingDirectory=/opt/voice_to_clipboard
 EnvironmentFile=/etc/voice_to_clipboard/voice_to_clipboard.env
-ExecStart=/opt/voice_to_clipboard/.venv/bin/uvicorn voice_to_clipboard:app --host 127.0.0.1 --port 43171
+ExecStart=/opt/voice_to_clipboard/.venv/bin/uvicorn voice_to_clipboard:app --host 127.0.0.1 --port 43171 --workers 1 --limit-concurrency 16 --timeout-graceful-shutdown 45
+# Wait for the HTTP endpoint, including a full queue (503) that needs to be drained.
+ExecStartPost=/bin/sh -c 'until /usr/bin/curl --silent --noproxy "*" --max-time 2 --output /dev/null http://127.0.0.1:43171/vtc/health; do sleep 1; done'
+TimeoutStopSec=90
 Restart=on-failure
 RestartSec=5
 
@@ -21,6 +24,19 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallFilter=@system-service
+MemoryMax=512M
+TasksMax=64
 StandardOutput=journal
 StandardError=journal
 
